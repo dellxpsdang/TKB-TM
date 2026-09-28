@@ -1,0 +1,8 @@
+{
+  "name": "TKB thông minh",
+  "description": "Ứng dụng quản lý, tự động xếp thời khóa biểu và xử lý xung đột theo chuẩn Bộ GD\u0026ĐT dành cho trường THCS.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

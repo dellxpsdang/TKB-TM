@@ -1,0 +1,37 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Helper functions
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // School Timetable Databases Collection
+    match /databases/{databaseId} {
+      // Allow read (get & list) if user owns the document or it's a query for own documents
+      allow read: if isSignedIn() && (resource == null || resource.data.ownerId == request.auth.uid);
+      
+      // Allow create if user is authenticated and sets their own ownerId
+      allow create: if isSignedIn()
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.id is string
+        && request.resource.data.data is string;
+
+      // Allow update if user owns the document and ownerId remains unchanged
+      allow update: if isSignedIn()
+        && (resource == null || resource.data.ownerId == request.auth.uid)
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.data is string;
+
+      // Allow delete if user owns the document
+      allow delete: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+    }
+
+    // User Profiles Collection
+    match /users/{userId} {
+      allow read: if isSignedIn() && (resource == null || userId == request.auth.uid || resource.data.uid == request.auth.uid);
+      allow write: if isSignedIn() && userId == request.auth.uid;
+    }
+  }
+}
+

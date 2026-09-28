@@ -1,0 +1,46 @@
+{
+  "entities": {
+    "SchoolDatabase": {
+      "title": "School Database",
+      "description": "Entire timetable database document for a school or user account containing settings, classes, teachers, subjects, rooms, assignments, requirements, and timetables",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "schoolName": { "type": "string", "maxLength": 200 },
+        "schoolYear": { "type": "string", "maxLength": 50 },
+        "semester": { "type": "number" },
+        "data": { "type": "string", "maxLength": 1048576 },
+        "version": { "type": "string", "maxLength": 50 },
+        "updatedAt": { "type": "string", "maxLength": 100 },
+        "createdAt": { "type": "string", "maxLength": 100 }
+      },
+      "required": ["id", "ownerId", "data", "updatedAt", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "User profile with role and access metadata",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 255 },
+        "displayName": { "type": "string", "maxLength": 255 },
+        "photoURL": { "type": "string", "maxLength": 1024 },
+        "role": { "type": "string", "enum": ["ADMIN", "SCHEDULER", "TEACHER", "VIEWER"] },
+        "createdAt": { "type": "string", "maxLength": 100 },
+        "updatedAt": { "type": "string", "maxLength": 100 }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/databases/{databaseId}": {
+      "schema": "SchoolDatabase",
+      "description": "Collection of school timetable databases indexed by id"
+    },
+    "/users/{userId}": {
+      "schema": "UserProfile",
+      "description": "Collection of user profiles"
+    }
+  }
+}
