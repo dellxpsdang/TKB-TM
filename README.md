@@ -64,6 +64,15 @@ Giữ cửa sổ terminal chạy `npm run dev` mở trong khi dùng ứng dụng
 npm run build
 ```
 
+### Deploy giao diện lên GitHub Pages
+Workflow `.github/workflows/deploy-pages.yml` tự build và deploy giao diện khi có commit mới lên nhánh `main`.
+
+1. Trên GitHub, mở **Settings → Pages** của repository và đặt **Source** thành **GitHub Actions**.
+2. Mở tab **Actions**, chờ workflow **Deploy to GitHub Pages** chạy xong.
+3. Website sẽ có tại `https://dellxpsdang.github.io/TKB-TM/`.
+
+GitHub Pages chỉ host giao diện tĩnh. Đăng nhập Google cần thêm `dellxpsdang.github.io` vào danh sách **Authorized domains** trong Firebase Authentication. Chức năng tự xếp CP-SAT cần dịch vụ Python được host riêng; proxy `/solver` trong Vite chỉ dùng khi phát triển local.
+
 ---
 
 ## 3. CÁC TÀI LIỆU THIẾT KẾ KÈM THEO

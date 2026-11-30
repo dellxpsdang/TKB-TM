@@ -5,6 +5,9 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    // The repository site is published at /TKB-TM/ on GitHub Pages.
+    // Keep root-relative paths for local development and other hosts.
+    base: process.env.GITHUB_ACTIONS === 'true' ? '/TKB-TM/' : '/',
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {
