@@ -14,20 +14,24 @@ import { DiagnosticService } from '../engine/DiagnosticService';
 
 interface DiagnosticViewProps {
   storage: StorageService;
-  onNavigate: (tab: any) => void;
+  onNavigate: (tab: any, item?: DiagnosticItem) => void;
   onOpenAutoScheduler: () => void;
+  readOnly?: boolean;
 }
 
 export const DiagnosticView: React.FC<DiagnosticViewProps> = ({
   storage,
   onNavigate,
   onOpenAutoScheduler,
+  readOnly = false,
 }) => {
   const [items, setItems] = useState<DiagnosticItem[]>(() => DiagnosticService.runPreFlightCheck(storage));
+  const [lastCheckedAt, setLastCheckedAt] = useState<Date | null>(null);
 
   const handleRecheck = () => {
     const updated = DiagnosticService.runPreFlightCheck(storage);
     setItems(updated);
+    setLastCheckedAt(new Date());
   };
 
   const errorItems = items.filter((i) => i.level === 'ERROR');
@@ -56,8 +60,13 @@ export const DiagnosticView: React.FC<DiagnosticViewProps> = ({
             <RotateCcw className="w-4 h-4" />
             <span>Kiểm tra lại dữ liệu</span>
           </button>
+          {lastCheckedAt && (
+            <span className="text-[11px] text-slate-500" role="status" aria-live="polite">
+              Đã kiểm tra lúc {lastCheckedAt.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+            </span>
+          )}
 
-          {errorItems.length === 0 && (
+          {!readOnly && errorItems.length === 0 && (
             <button
               onClick={onOpenAutoScheduler}
               className="inline-flex items-center gap-2 px-4 py-2 text-xs font-extrabold text-white bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 rounded-lg shadow-sm transition-all hover:scale-105 cursor-pointer"
@@ -160,7 +169,7 @@ export const DiagnosticView: React.FC<DiagnosticViewProps> = ({
                     if (cat.includes('lớp') || cat.includes('quỹ thời gian')) {
                       onNavigate('classes');
                     } else if (cat.includes('giáo viên') || cat.includes('giờ rảnh') || cat.includes('nghỉ')) {
-                      onNavigate('teacher_availability');
+                      onNavigate('teacher_availability', item);
                     } else if (cat.includes('phòng')) {
                       onNavigate('rooms');
                     } else if (cat.includes('phân công') || cat.includes('môn học')) {

@@ -46,6 +46,9 @@ interface ConflictQuickFixModalProps {
   period?: number;
   classId?: string;
   teacherId?: string;
+  subjectId?: string;
+  missingPeriods?: number;
+  unassignedReasons?: string[];
   versionId?: string;
   onSuccess: (message: string) => void;
 }
@@ -62,11 +65,12 @@ export const ConflictQuickFixModal: React.FC<ConflictQuickFixModalProps> = ({
   period: propPeriod,
   classId: propClassId,
   teacherId: propTeacherId,
+  subjectId: propSubjectId,
+  missingPeriods,
+  unassignedReasons,
   versionId,
   onSuccess,
 }) => {
-  if (!isOpen) return null;
-
   const db = storage.getDB();
   const classes = db.classes || [];
   const teachers = db.teachers || [];
@@ -89,43 +93,54 @@ export const ConflictQuickFixModal: React.FC<ConflictQuickFixModalProps> = ({
   const targetTeacherId = initialEntry?.teacher_id || conflict?.teacher_id || propTeacherId;
 
   // Find exact entry if not provided
-  const currentEntry =
-    initialEntry ||
-    allEntries.find(
-      (e) =>
-        e.class_id === targetClassId &&
-        e.day_of_week === targetDay &&
-        e.session === targetSession &&
-        e.period === targetPeriod
-    ) ||
-    allEntries.find(
-      (e) =>
-        e.teacher_id === targetTeacherId &&
-        e.day_of_week === targetDay &&
-        e.session === targetSession &&
-        e.period === targetPeriod
-    );
+  const currentEntry = missingPeriods !== undefined
+    ? null
+    : initialEntry ||
+      allEntries.find(
+        (e) =>
+          e.class_id === targetClassId &&
+          e.day_of_week === targetDay &&
+          e.session === targetSession &&
+          e.period === targetPeriod
+      ) ||
+      allEntries.find(
+        (e) =>
+          e.teacher_id === targetTeacherId &&
+          e.day_of_week === targetDay &&
+          e.session === targetSession &&
+          e.period === targetPeriod
+      );
 
   const targetClass = classes.find((c) => c.id === (currentEntry?.class_id || targetClassId));
-  const targetSubject = subjects.find((s) => s.id === currentEntry?.subject_id);
+  const targetSubject = subjects.find((s) => s.id === (currentEntry?.subject_id || propSubjectId));
   const targetTeacher = teachers.find((t) => t.id === (currentEntry?.teacher_id || targetTeacherId));
   const targetRoom = rooms.find((r) => r.id === currentEntry?.room_id);
+  const targetAssignment = assignments.find((assignment) =>
+    assignment.class_id === targetClassId && assignment.subject_id === (currentEntry?.subject_id || propSubjectId)
+  );
+  const targetRequirement = db.teachingRequirements.find((requirement) => requirement.assignment_id === targetAssignment?.id);
+  const assignedPattern: AcademicWeekPattern = targetRequirement?.week_pattern === 'ODD_WEEK'
+    ? 'ODD'
+    : targetRequirement?.week_pattern === 'EVEN_WEEK'
+      ? 'EVEN'
+      : 'EVERY';
 
   // Form state
-  const [selectedSubjectId, setSelectedSubjectId] = useState<string>(currentEntry?.subject_id || subjects[0]?.id || '');
-  const [selectedTeacherId, setSelectedTeacherId] = useState<string>(currentEntry?.teacher_id || teachers[0]?.id || '');
+  const [selectedSubjectId, setSelectedSubjectId] = useState<string>(currentEntry?.subject_id || propSubjectId || subjects[0]?.id || '');
+  const [selectedTeacherId, setSelectedTeacherId] = useState<string>(currentEntry?.teacher_id || propTeacherId || teachers[0]?.id || '');
   const [selectedRoomId, setSelectedRoomId] = useState<string>(currentEntry?.room_id || '');
   const [selectedDay, setSelectedDay] = useState<DayOfWeek>(targetDay);
   const [selectedSession, setSelectedSession] = useState<SessionType>(targetSession);
   const [selectedPeriod, setSelectedPeriod] = useState<number>(targetPeriod);
-  const [selectedPattern, setSelectedPattern] = useState<AcademicWeekPattern>(currentEntry?.academic_week_pattern || 'EVERY');
+  const [selectedPattern, setSelectedPattern] = useState<AcademicWeekPattern>(currentEntry?.academic_week_pattern || assignedPattern);
   const [activeTab, setActiveTab] = useState<'EDIT' | 'CHANGE_TEACHER' | 'MOVE_PERIOD' | 'SWAP'>('EDIT');
 
   // Synchronize state whenever props or target changes
   useEffect(() => {
     if (isOpen) {
-      const entry =
-        initialEntry ||
+      const entry = missingPeriods !== undefined
+        ? null
+        : initialEntry ||
         allEntries.find(
           (e) =>
             e.class_id === targetClassId &&
@@ -141,16 +156,16 @@ export const ConflictQuickFixModal: React.FC<ConflictQuickFixModalProps> = ({
             e.period === targetPeriod
         );
 
-      setSelectedSubjectId(entry?.subject_id || subjects[0]?.id || '');
+      setSelectedSubjectId(entry?.subject_id || propSubjectId || subjects[0]?.id || '');
       setSelectedTeacherId(entry?.teacher_id || targetTeacherId || teachers[0]?.id || '');
       setSelectedRoomId(entry?.room_id || '');
       setSelectedDay(targetDay);
       setSelectedSession(targetSession);
       setSelectedPeriod(targetPeriod);
-      setSelectedPattern(entry?.academic_week_pattern || 'EVERY');
+      setSelectedPattern(entry?.academic_week_pattern || assignedPattern);
       setActiveTab('EDIT');
     }
-  }, [isOpen, initialEntry, conflict, propDay, propSession, propPeriod, propClassId, propTeacherId, targetClassId, targetTeacherId, targetDay, targetSession, targetPeriod]);
+  }, [isOpen, initialEntry, conflict, missingPeriods, propDay, propSession, propPeriod, propClassId, propTeacherId, propSubjectId, targetClassId, targetTeacherId, targetDay, targetSession, targetPeriod]);
 
   // Swap target
   const [swapTargetEntryId, setSwapTargetEntryId] = useState<string>('');
@@ -321,30 +336,33 @@ export const ConflictQuickFixModal: React.FC<ConflictQuickFixModalProps> = ({
     onClose();
   };
 
+  if (!isOpen) return null;
+
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
       <div className="bg-white rounded-2xl max-w-xl w-full max-h-[90vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
         
         {/* Header */}
-        <div className={`p-4 border-b flex items-center justify-between text-white ${
+        <div className={`p-4 border-b flex items-center justify-between ${
           cellConflicts.length > 0
-            ? 'bg-gradient-to-r from-red-700 to-amber-700'
-            : 'bg-gradient-to-r from-blue-900 to-indigo-900'
+            ? 'bg-gradient-to-r from-red-700 to-amber-700 text-white'
+            : 'bg-gradient-to-r from-blue-100 to-indigo-100 text-slate-800'
         }`}>
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-lg bg-white/20 flex items-center justify-center">
               {cellConflicts.length > 0 ? (
                 <AlertTriangle className="w-5 h-5 text-amber-200 animate-pulse" />
               ) : (
-                <Sparkles className="w-5 h-5 text-blue-200" />
+                <Sparkles className={`w-5 h-5 ${cellConflicts.length > 0 ? 'text-blue-200' : 'text-blue-700'}`} />
               )}
             </div>
             <div>
               <h3 className="text-base font-black tracking-tight">
                 {cellConflicts.length > 0 ? 'XỬ LÝ LỖI & ĐIỀU CHỈNH TIẾT HỌC' : 'CHỈNH SỬA & ĐIỀU PHỐI TIẾT HỌC'}
               </h3>
-              <p className="text-xs text-white/80">
-                Lớp {targetClass?.class_code} • {DAY_NAMES[targetDay]} - {targetSession === 'MORNING' ? 'Sáng' : 'Chiều'} Tiết {targetPeriod}
+          <p className={`text-xs ${cellConflicts.length > 0 ? 'text-white/80' : 'text-slate-600'}`}>
+                Lớp {targetClass?.class_code || '—'} • {targetSubject?.subject_name || 'Chưa rõ môn'} • {targetTeacher?.full_name || 'Chưa rõ giáo viên'}
+                {missingPeriods ? ` • Còn thiếu ${missingPeriods} tiết` : ` • ${DAY_NAMES[targetDay]} - ${targetSession === 'MORNING' ? 'Sáng' : 'Chiều'} Tiết ${targetPeriod}`}
               </p>
             </div>
           </div>
@@ -358,6 +376,14 @@ export const ConflictQuickFixModal: React.FC<ConflictQuickFixModalProps> = ({
 
         {/* Content Body */}
         <div className="p-5 overflow-y-auto space-y-4 text-xs">
+
+          {missingPeriods !== undefined && (
+            <div className="p-3 rounded-xl border border-amber-300 bg-amber-50 text-amber-950 space-y-1">
+              <p className="font-extrabold">Đang xử lý phân công chưa xếp được</p>
+              <p>Lớp {targetClass?.class_code || '—'} • {targetSubject?.subject_name || 'Chưa rõ môn'} • {targetTeacher?.full_name || 'Chưa rõ giáo viên'} • Thiếu {missingPeriods} tiết.</p>
+              {unassignedReasons?.map((reason, index) => <p key={index}>• {reason}</p>)}
+            </div>
+          )}
           
           {/* Conflict Alert Box with Deep Classification & Explanation */}
           {cellConflicts.length > 0 && (

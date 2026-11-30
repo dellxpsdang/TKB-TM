@@ -77,7 +77,7 @@ export const AcademicWeeksView: React.FC<AcademicWeeksViewProps> = ({
     const res = storage.applyOptimizedInformaticsWholeSchool();
     setInformaticsConfigs({ ...storage.getInformaticsGradeConfigs() });
     showToast(
-      `⚡ Đã áp dụng phân bổ chuẩn toàn trường: Khối 6,8 (Tuần chẵn 2 tiết) • Khối 7,9 (Tuần lẻ 2 tiết) cho ${res.updatedCount} lớp!`
+      `⚡ Đã áp dụng phân bổ chuẩn toàn trường: Khối 6,9 (Tuần lẻ 2 tiết) • Khối 7,8 (Tuần chẵn 2 tiết) cho ${res.updatedCount} lớp!`
     );
   };
 
@@ -142,22 +142,22 @@ export const AcademicWeeksView: React.FC<AcademicWeeksViewProps> = ({
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="bg-gradient-to-r from-blue-900 via-indigo-900 to-slate-900 text-white rounded-2xl p-5 shadow-sm border border-indigo-800/40">
+      <div className="bg-gradient-to-r from-blue-50 via-sky-50 to-indigo-50 text-slate-800 rounded-2xl p-5 shadow-sm border border-blue-100">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="flex items-start gap-3.5">
-            <div className="w-12 h-12 rounded-xl bg-indigo-500/20 flex items-center justify-center border border-indigo-400/30 shrink-0">
-              <CalendarDays className="w-6 h-6 text-indigo-300" />
+            <div className="w-12 h-12 rounded-xl bg-indigo-100 flex items-center justify-center border border-indigo-200 shrink-0">
+              <CalendarDays className="w-6 h-6 text-indigo-700" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-indigo-400/20 text-indigo-300 border border-indigo-300/30">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-white/80 text-indigo-700 border border-indigo-200">
                   Chu kỳ năm học & Đợt TKB
                 </span>
                 <h2 className="text-lg font-black tracking-tight">
                   QUẢN LÝ THỜI KHÓA BIỂU THEO TUẦN & THAY ĐỔI PCCM
                 </h2>
               </div>
-              <p className="text-xs text-indigo-100/90 mt-1 leading-relaxed">
+              <p className="text-xs text-slate-600 mt-1 leading-relaxed">
                 Hỗ trợ áp dụng nhiều phiên bản TKB theo từng khoảng tuần thực học trong năm (Ví dụ: <strong>Tuần 1 - 6</strong> áp dụng TKB 1; từ <strong>Tuần 7 - 18</strong> thay đổi phân công chuyên môn hoặc đổi lịch thì áp dụng TKB 2).
               </p>
             </div>
@@ -217,7 +217,7 @@ export const AcademicWeeksView: React.FC<AcademicWeeksViewProps> = ({
               className="px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-black text-xs shadow-xs cursor-pointer flex items-center gap-1 transition-all"
             >
               <Zap className="w-3.5 h-3.5 text-amber-200" />
-              <span>⚡ Áp dụng chuẩn: K6,8 Chẵn • K7,9 Lẻ</span>
+              <span>⚡ Áp dụng chuẩn: K6,9 Lẻ • K7,8 Chẵn</span>
             </button>
             {onNavigateToFixedPeriods && (
               <button

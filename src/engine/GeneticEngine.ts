@@ -48,7 +48,7 @@ export interface Gene {
   subjectId: string;
   periodsCount: number; // 1 (single), 2 (double), 3 (triple/HĐTN)
   weekPattern: AcademicWeekPattern; // 'EVERY' | 'ODD' | 'EVEN'
-  isFixed: boolean; // Locked periods like Chào cờ T2, SHL T6
+  isFixed: boolean; // Locked periods such as Monday assembly
   allowedSession: 'MORNING' | 'AFTERNOON' | 'BOTH';
   preferredSession: 'MORNING' | 'AFTERNOON' | 'NONE';
   requiresRoom: boolean;
@@ -86,6 +86,7 @@ export interface GAParameters {
 export class GeneticEngine {
   private schoolDays: DayOfWeek[];
   private morningPeriods: number;
+  private morningPeriodsByDay: Partial<Record<DayOfWeek, number>>;
   private afternoonPeriods: number;
   private classes: ClassItem[];
   private teachers: Teacher[];
@@ -121,14 +122,19 @@ export class GeneticEngine {
     this.classes = classes.filter((c) => c.active);
     this.teachers = teachers.filter((t) => t.active);
     this.subjects = subjects.filter((s) => s.active);
-    this.assignments = assignments.filter((a) => a.active);
+    this.assignments = assignments.filter((a) => a.active && !this.subjects.some((subject) =>
+      subject.id === a.subject_id && (subject.subject_code?.toUpperCase() === 'SHL' || subject.subject_name.toLowerCase().includes('sinh hoạt lớp'))
+    ));
     this.requirements = requirements;
-    this.fixedPeriods = fixedPeriods;
+    this.fixedPeriods = fixedPeriods.filter((period) => period.type !== 'HOMEROOM' && !this.subjects.some((subject) =>
+      subject.id === period.subject_id && (subject.subject_code?.toUpperCase() === 'SHL' || subject.subject_name.toLowerCase().includes('sinh hoạt lớp'))
+    ));
     this.teacherAvailabilities = teacherAvailabilities;
     this.rooms = rooms.filter((r) => r.active);
 
     this.schoolDays = settings.school_days.length > 0 ? settings.school_days : ['MON', 'TUE', 'WED', 'THU', 'FRI'];
-    this.morningPeriods = settings.morning_periods || 5;
+    this.morningPeriodsByDay = settings.morning_periods_by_day || {};
+    this.morningPeriods = Math.max(settings.morning_periods || 5, ...Object.values(this.morningPeriodsByDay).filter((value): value is number => value !== undefined));
     this.afternoonPeriods = settings.afternoon_periods || 4;
 
     this.enforceUniform4Days = options?.enforceUniform4Days ?? true;
@@ -173,7 +179,7 @@ export class GeneticEngine {
     let idx = 0;
     this.schoolDays.forEach((day) => {
       // Morning slots
-      const morningMax = this.morningPeriods;
+      const morningMax = this.morningPeriodsByDay[day] ?? this.morningPeriods;
       for (let p = 1; p <= morningMax; p++) {
         this.availableSlotsCache.push({
           day,
@@ -211,13 +217,10 @@ export class GeneticEngine {
       if (isTinOrGdtc && gene.allowedSession === 'AFTERNOON' && slot.session !== 'AFTERNOON') continue;
 
       // Check max period bounds for session
-      const isUniform4 = this.uniform4Days.includes(slot.day);
-      const sessionMax =
-        slot.session === 'MORNING'
-          ? isUniform4 && this.enforceUniform4Days
-            ? 4
-            : this.morningPeriods
-          : this.afternoonPeriods;
+      const grade = this.classes.find((item) => item.id === gene.classId)?.grade;
+      const sessionMax = slot.session === 'MORNING'
+        ? (this.morningPeriodsByDay[slot.day] ?? (grade !== 8 && (slot.day === 'WED' || slot.day === 'FRI') ? Math.min(4, this.morningPeriods) : this.morningPeriods))
+        : this.afternoonPeriods;
 
       if (slot.period + gene.periodsCount - 1 > sessionMax) {
         continue;
@@ -241,7 +244,7 @@ export class GeneticEngine {
     const genes: Gene[] = [];
     let geneIndex = 1;
 
-    // 1. Process Fixed Periods (Chào cờ, Sinh hoạt lớp, v.v.)
+    // 1. Process fixed periods other than homeroom/SHL.
     const fixedSlotsMap = new Map<string, FixedPeriod>();
     this.fixedPeriods.forEach((fp) => {
       if (fp.locked) {
@@ -303,7 +306,7 @@ export class GeneticEngine {
       const cls = this.classes.find((c) => c.id === asg.class_id);
       const tch = this.teachers.find((t) => t.id === asg.teacher_id);
       const sub = this.subjects.find((s) => s.id === asg.subject_id);
-      if (!cls || !tch || !sub) return;
+      if (!cls || !tch || !sub || sub.subject_code?.toUpperCase() === 'SHL' || sub.subject_name.toLowerCase().includes('sinh hoạt lớp')) return;
 
       const req = this.requirements.find((r) => r.assignment_id === asg.id);
       let count = asg.periods_per_week;
@@ -526,7 +529,6 @@ export class GeneticEngine {
     // Overlap trackers
     const teacherOccupied = new Set<string>(); // `${pattern}_${day}_${session}_${period}_${teacherId}`
     const classOccupied = new Set<string>();   // `${pattern}_${day}_${session}_${period}_${classId}`
-    const roomOccupied = new Set<string>();    // `${pattern}_${day}_${session}_${period}_${roomId}`
 
     // Structure metrics
     const teacherSchedule = new Map<string, number[]>(); // `${teacherId}_${day}_${session}` -> [periods]
@@ -543,7 +545,7 @@ export class GeneticEngine {
 
     // 1. HARD CONSTRAINTS VERIFICATION
     for (const gene of chromosome.genes) {
-      const { assignedSlot: slot, periodsCount, teacherId, classId, assignedRoomId, weekPattern, subjectId } = gene;
+      const { assignedSlot: slot, periodsCount, teacherId, classId, weekPattern, subjectId } = gene;
 
       const patternsToCheck: AcademicWeekPattern[] =
         weekPattern === 'EVERY' ? ['EVERY', 'ODD', 'EVEN'] : [weekPattern, 'EVERY'];
@@ -567,14 +569,8 @@ export class GeneticEngine {
           }
           classOccupied.add(cKey);
 
-          // Hard 3: Room conflict
-          if (assignedRoomId) {
-            const rKey = `${pat}_${timeKey}_${assignedRoomId}`;
-            if (roomOccupied.has(rKey)) {
-              hardViolations += 20;
-            }
-            roomOccupied.add(rKey);
-          }
+          // Room capacity is not a scheduling constraint; room type is chosen
+          // when the gene is created, but simultaneous use does not conflict.
         }
 
         // Hard 4: Teacher unavailable time
@@ -582,14 +578,9 @@ export class GeneticEngine {
           hardViolations += 30;
         }
 
-        // Hard 5: Uniform 4 periods on T3 & T5 morning rule (Tiết 5 nghỉ đồng loạt)
-        if (
-          this.enforceUniform4Days &&
-          this.uniform4Days.includes(slot.day) &&
-          slot.session === 'MORNING' &&
-          p > 4
-        ) {
-          hardViolations += 100; // Extreme penalty for assigning period 5 on T3/T5 morning
+        // Non-grade-8 classes have four morning periods on Wednesday and Friday.
+        if ((slot.day === 'WED' || slot.day === 'FRI') && this.classes.find((item) => item.id === classId)?.grade !== 8 && slot.session === 'MORNING' && p > 4) {
+          hardViolations += 100;
         }
 
         // Record for soft constraints
@@ -727,7 +718,7 @@ export class GeneticEngine {
 
   /**
    * Crossover Operator: Class-based Uniform Crossover
-   * Preserves 100% of Fixed Periods (Chào cờ, Sinh hoạt lớp)
+   * Preserves 100% of fixed periods other than homeroom/SHL.
    */
   public crossover(parentA: Chromosome, parentB: Chromosome): Chromosome {
     const childGenes: Gene[] = [];

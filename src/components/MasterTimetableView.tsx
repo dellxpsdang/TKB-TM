@@ -42,11 +42,13 @@ import { SchedulingEngine } from '../engine/SchedulingEngine';
 import { ExportService } from '../engine/ExportService';
 import { ConflictQuickFixModal } from './ConflictQuickFixModal';
 import { formatEntryCell, formatTeacherShortName, formatSubjectShortName } from '../utils/formatters';
+import { getConflictGuidance } from '../utils/conflictGuidance';
 
 interface MasterTimetableViewProps {
   storage: StorageService;
   engine: SchedulingEngine;
   onOpenAutoScheduler: () => void;
+  readOnly?: boolean;
 }
 
 type ViewLayoutMode = 'CLASS_COLUMNS' | 'TEACHER_COLUMNS' | 'CLASS_ROWS';
@@ -86,6 +88,7 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
   storage,
   engine,
   onOpenAutoScheduler,
+  readOnly = false,
 }) => {
   const [db, setDb] = useState(() => storage.getDB());
 
@@ -111,9 +114,11 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
   const [layoutMode, setLayoutMode] = useState<ViewLayoutMode>('CLASS_COLUMNS');
   const [selectedWeekNumber, setSelectedWeekNumber] = useState<number>(1);
   const [selectedSessionFilter, setSelectedSessionFilter] = useState<'ALL' | 'MORNING' | 'AFTERNOON'>('ALL');
+  const showSessionColumn = selectedSessionFilter === 'ALL';
   const [selectedGradeFilter, setSelectedGradeFilter] = useState<number | 'ALL'>('ALL');
   const [selectedDeptFilter, setSelectedDeptFilter] = useState<string | 'ALL'>('ALL');
   const [displayMode, setDisplayMode] = useState<'SHORT_NAME' | 'FULL_NAME' | 'SUBJECT_ONLY'>('SHORT_NAME');
+  const [printOrientation, setPrintOrientation] = useState<'portrait' | 'landscape'>('landscape');
   const [searchQuery, setSearchQuery] = useState('');
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [isConfirmClearOpen, setIsConfirmClearOpen] = useState(false);
@@ -292,6 +297,7 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
     conflict?: ConflictDetail | null,
     teacherId?: string
   ) => {
+    if (readOnly) return;
     setQuickFixState({
       isOpen: true,
       classId,
@@ -306,6 +312,7 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
 
   // Clear Timetable Data
   const handleClearTimetable = () => {
+    if (readOnly) return;
     const res = storage.clearAllTimetableData();
     setIsConfirmClearOpen(false);
     showToast(`🗑️ Đã làm sạch toàn bộ dữ liệu TKB cũ (${res.clearedEntries} tiết đã xóa). Sẵn sàng xếp mới!`);
@@ -317,17 +324,18 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
 
   return (
     <div className="space-y-4">
+      <style>{`@media print { @page { size: A4 ${printOrientation}; margin: 8mm 6mm; } #printable-timetable .overflow-x-auto { overflow: visible !important; } #printable-timetable table { min-width: 0 !important; } }`}</style>
       {/* Week Selector & Action Bar (Hidden on print) */}
-      <div className="no-print bg-slate-900 text-white rounded-2xl p-4 shadow-sm space-y-3">
+      <div className="no-print bg-gradient-to-r from-blue-50 via-sky-50 to-slate-50 text-slate-800 rounded-2xl p-4 shadow-sm border border-blue-100 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <School className="w-5 h-5 text-blue-400" />
+            <School className="w-5 h-5 text-blue-700" />
             <h1 className="text-base sm:text-lg font-black tracking-wide">
               THỜI KHÓA BIỂU TOÀN TRƯỜNG THCS
             </h1>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          {!readOnly && <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={handleSyncData}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg transition-all cursor-pointer"
@@ -353,7 +361,7 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
               <Sparkles className="w-4 h-4 animate-pulse" />
               <span>Xếp TKB Tự Động</span>
             </button>
-          </div>
+          </div>}
         </div>
 
         {/* Academic Weeks Pills */}
@@ -367,7 +375,7 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
                 className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all shrink-0 flex items-center gap-1.5 cursor-pointer ${
                   isSelected
                     ? 'bg-blue-600 text-white shadow-md ring-2 ring-blue-300'
-                    : 'bg-white/10 hover:bg-white/20 text-slate-200 border border-white/10'
+                    : 'bg-white/80 hover:bg-white text-slate-700 border border-slate-200'
                 }`}
               >
                 <span>Tuần {w.week_number}</span>
@@ -394,7 +402,7 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
               }`}
             >
               <Columns className="w-4 h-4" />
-              <span>MỖI LỚP 1 CỘT (IN ẤN & BẢNG TIN)</span>
+              <span>MỖI LỚP 2 CỘT: MÔN / GV</span>
             </button>
 
             <button
@@ -427,16 +435,36 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
             <button
               onClick={() => {
                 if (layoutMode === 'TEACHER_COLUMNS') {
-                  ExportService.exportMasterByTeacherColumns(storage, { weekNumber: selectedWeekNumber });
+                  ExportService.exportMasterByTeacherColumns(storage, {
+                    weekNumber: selectedWeekNumber,
+                    versionId: activeVersion?.id,
+                    sessionFilter: selectedSessionFilter,
+                    teacherIds: filteredTeachers.map((teacher) => teacher.id),
+                  });
+                } else if (layoutMode === 'CLASS_ROWS') {
+                  ExportService.exportMasterByClassRows(storage, {
+                    weekNumber: selectedWeekNumber,
+                    versionId: activeVersion?.id,
+                    sessionFilter: selectedSessionFilter,
+                    gradeFilter: selectedGradeFilter,
+                    classIds: filteredClasses.map((cls) => cls.id),
+                  });
                 } else {
-                  ExportService.exportMasterByClassColumns(storage, { weekNumber: selectedWeekNumber });
+                  ExportService.exportMasterByClassColumns(storage, {
+                    weekNumber: selectedWeekNumber,
+                    versionId: activeVersion?.id,
+                    sessionFilter: selectedSessionFilter,
+                    gradeFilter: selectedGradeFilter,
+                    classIds: filteredClasses.map((cls) => cls.id),
+                    displayMode,
+                  });
                 }
-                showToast('📊 Đã xuất file Excel theo đúng cấu trúc cột!');
+                showToast('📊 Đã xuất file Excel theo bố cục đang xem trên web!');
               }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors cursor-pointer"
             >
               <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
-              <span>Xuất Excel ({layoutMode === 'TEACHER_COLUMNS' ? 'Mỗi GV 1 Cột' : 'Mỗi Lớp 1 Cột'})</span>
+              <span>Xuất Excel ({layoutMode === 'TEACHER_COLUMNS' ? 'Mỗi GV 1 Cột' : layoutMode === 'CLASS_ROWS' ? 'Ma trận hàng ngang' : 'Mỗi Lớp: Môn / GV'})</span>
             </button>
 
             <button
@@ -446,6 +474,19 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
               <Printer className="w-4 h-4" />
               <span>In TKB (Bản in chuẩn)</span>
             </button>
+
+            <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700">
+              <span>Giấy in:</span>
+              <select
+                value={printOrientation}
+                onChange={(event) => setPrintOrientation(event.target.value as 'portrait' | 'landscape')}
+                className="bg-white border border-slate-300 rounded-lg px-2 py-1.5"
+                aria-label="Chọn khổ giấy in thời khóa biểu"
+              >
+                <option value="portrait">A4 đứng</option>
+                <option value="landscape">A4 ngang</option>
+              </select>
+            </label>
           </div>
         </div>
 
@@ -568,30 +609,40 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
                 {/* Clickable conflict badges */}
                 <div className="flex flex-wrap gap-2 max-h-32 overflow-y-auto pt-1">
                   {conflicts.map((c, i) => (
+                    (() => {
+                      const guidance = getConflictGuidance(c);
+                      return (
                     <button
+                      disabled={readOnly}
                       key={`conflict-btn-${c.id || ''}-${i}`}
                       type="button"
                       onClick={() => handleOpenQuickFix(c.class_id, c.day, c.session, c.period, null, c, c.teacher_id)}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-extrabold bg-white hover:bg-red-100/80 border-2 border-red-300 text-red-900 shadow-xs hover:scale-102 transition-all cursor-pointer text-left"
                     >
                       <Wrench className="w-3.5 h-3.5 text-red-600 shrink-0" />
-                      <span>{c.message}</span>
+                      <span className="flex flex-col gap-1 flex-1">
+                        <span>{c.message}</span>
+                        <span className="font-medium text-[11px] text-slate-700"><strong>Vì sao:</strong> {guidance.reason}</span>
+                        <span className="font-medium text-[11px] text-blue-800"><strong>Đề xuất:</strong> {guidance.suggestion}</span>
+                      </span>
                       <span className="text-[10px] px-1.5 py-0.2 bg-red-600 text-white rounded font-bold ml-1">
                         Sửa ngay ➔
                       </span>
                     </button>
+                      );
+                    })()
                   ))}
                 </div>
               </div>
             </div>
 
-            <button
+            {!readOnly && <button
               onClick={onOpenAutoScheduler}
               className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white font-extrabold text-xs rounded-xl shadow-md cursor-pointer shrink-0 transition-transform hover:scale-105 flex items-center gap-1.5"
             >
               <Sparkles className="w-4 h-4" />
               <span>⚡ Tự động sửa 100%</span>
-            </button>
+            </button>}
           </div>
         </div>
       )}
@@ -607,9 +658,14 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
       {/* PRINTABLE TIMETABLE CONTAINER (Optimized for Screen & Print Landscape A3/A4) */}
       {/* ========================================================================= */}
       <div id="printable-timetable" className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden print:border-0 print:shadow-none print:m-0 print:p-0">
+        <div className="hidden print:grid print:grid-cols-[1fr_2fr] print:items-center print:gap-3 print:border-b-2 print:border-black print:p-2 print:text-[11px]">
+          <strong>PHÂN HIỆU {settings.school_name.toUpperCase()}</strong>
+          <strong className="text-right">THỜI KHÓA BIỂU NĂM HỌC {settings.school_year} - HỌC KỲ {settings.semester}</strong>
+          <strong className="col-span-2 text-center">Áp dụng từ Tuần {String(selectedWeekNumber).padStart(2, '0')} ({selectedSessionFilter === 'MORNING' ? 'BUỔI SÁNG' : selectedSessionFilter === 'AFTERNOON' ? 'BUỔI CHIỀU' : 'SÁNG VÀ CHIỀU'})</strong>
+        </div>
         
         {/* Formal Header (Visible on Screen & Print) */}
-        <div className="p-4 border-b border-slate-200 bg-slate-50/80 print:bg-white print:border-b-2 print:border-black print:p-2">
+        <div className="p-4 border-b border-slate-200 bg-slate-50/80 print:hidden">
           <div className="grid grid-cols-3 items-start text-xs print:text-[10px]">
             {/* Top Left */}
             <div className="text-left">
@@ -631,14 +687,15 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
                 <span className="text-blue-700 print:text-black font-black"> Tuần {selectedWeekNumber} ({currentWeek?.week_pattern === 'ODD' ? 'TUẦN LẺ' : 'TUẦN CHẴN'})</span>
               </p>
               <p className="text-[10px] text-slate-500 italic print:text-black">
-                (Khối 6, 9 học Tin học Tuần Lẻ • Khối 7, 8 học Tin học Tuần Chẵn)
+                {selectedSessionFilter === 'MORNING' ? 'BUỔI SÁNG' : selectedSessionFilter === 'AFTERNOON' ? 'BUỔI CHIỀU' : 'TÁCH RIÊNG BUỔI SÁNG VÀ CHIỀU'}
+                {' • Khối 6, 9 học Tin học tuần lẻ • Khối 7, 8 học Tin học tuần chẵn'}
               </p>
             </div>
 
             {/* Top Right */}
             <div className="text-right">
               <p className="text-slate-600 print:text-black font-semibold">Áp dụng từ: <strong>{currentWeek?.start_date || 'Đầu học kỳ'}</strong></p>
-              <p className="text-slate-500 print:text-black text-[10px]">Mẫu chuẩn Bộ GD&ĐT • Khổ ngang Landscape</p>
+              <p className="text-slate-500 print:text-black text-[10px]">Mẫu chuẩn Bộ GD&ĐT • Khổ A4 {printOrientation === 'portrait' ? 'đứng' : 'ngang'}</p>
             </div>
           </div>
         </div>
@@ -651,18 +708,17 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
             <table className="w-full border-collapse text-[11px] print:text-[9px] min-w-[1100px] print:min-w-full border border-slate-300 print:border-black">
               <thead>
                 <tr className="bg-slate-900 text-white print:bg-slate-200 print:text-black text-center font-extrabold border-b border-slate-700 print:border-black">
-                  <th className="p-2 w-14 border-r border-slate-700 print:border-black bg-slate-950 print:bg-slate-300 sticky left-0 z-20">
+                  <th rowSpan={2} className="p-2 w-14 border-r border-slate-700 print:border-black bg-slate-950 print:bg-slate-300 sticky left-0 z-20">
                     Thứ
                   </th>
-                  <th className="p-2 w-12 border-r border-slate-700 print:border-black bg-slate-950 print:bg-slate-300">
-                    Buổi
-                  </th>
-                  <th className="p-2 w-10 border-r border-slate-700 print:border-black bg-slate-950 print:bg-slate-300">
+                  {showSessionColumn && <th rowSpan={2} className="p-2 w-12 border-r border-slate-700 print:border-black bg-slate-950 print:bg-slate-300">Buổi</th>}
+                  <th rowSpan={2} className="p-2 w-10 border-r border-slate-700 print:border-black bg-slate-950 print:bg-slate-300">
                     Tiết
                   </th>
                   {filteredClasses.map((cls) => (
                     <th
                       key={`col-class-${cls.id}`}
+                      colSpan={2}
                       className="p-2 border-r border-slate-700 print:border-black min-w-[80px] max-w-[120px] text-center"
                     >
                       <span className="text-xs sm:text-sm font-black text-blue-300 print:text-black block">
@@ -675,8 +731,15 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
                   ))}
                 </tr>
 
+                <tr className="bg-slate-800 text-slate-200 print:bg-slate-100 print:text-black text-center font-bold border-b border-slate-400 print:border-black text-[9px]">
+                  {filteredClasses.map((cls) => <React.Fragment key={`subheaders-${cls.id}`}>
+                    <th className="w-16 border-r border-slate-700 print:border-black bg-blue-950/60 print:bg-slate-100">Môn</th>
+                    <th className="w-16 border-r border-slate-700 print:border-black bg-indigo-950/60 print:bg-slate-100">GV</th>
+                  </React.Fragment>)}
+                </tr>
+
                 <tr className="bg-slate-800 text-slate-200 print:bg-slate-100 print:text-black text-center font-bold border-b border-slate-400 print:border-black text-[10px]">
-                  <th colSpan={3} className="p-1 border-r border-slate-700 print:border-black bg-slate-900 print:bg-slate-200 text-right pr-2">
+                  <th colSpan={showSessionColumn ? 3 : 2} className="p-1 border-r border-slate-700 print:border-black bg-slate-900 print:bg-slate-200 text-right pr-2">
                     GV Chủ nhiệm:
                   </th>
                   {filteredClasses.map((cls) => {
@@ -684,6 +747,7 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
                     return (
                       <th
                         key={`homeroom-${cls.id}`}
+                        colSpan={2}
                         className="p-1 border-r border-slate-700 print:border-black truncate text-[10px] font-semibold text-slate-200 print:text-black"
                         title={homeroomTch?.full_name || 'Chưa phân'}
                       >
@@ -719,7 +783,7 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
                         </td>
                       )}
 
-                      {slot.isFirstRowOfSession && (
+                      {showSessionColumn && slot.isFirstRowOfSession && (
                         <td
                           rowSpan={slot.sessionRowsCount}
                           className={`p-1.5 font-bold text-[11px] text-center border-r border-slate-300 print:border-black align-middle ${
@@ -752,73 +816,26 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
                         const sub = entry ? subjects.find((s) => s.id === entry.subject_id) : null;
                         const tch = entry ? teachers.find((t) => t.id === entry.teacher_id) : null;
                         const isFlag = slot.day === 'MON' && slot.session === 'MORNING' && slot.period === 1;
-                        const isHome = slot.day === 'FRI' && slot.session === 'MORNING' && slot.period === 5;
-
-                        let displayText = '';
-                        if (entry) {
-                          if (displayMode === 'SHORT_NAME') {
-                            displayText = formatEntryCell(sub?.subject_name, sub?.subject_code, tch?.full_name, isFlag, isHome);
-                          } else if (displayMode === 'FULL_NAME') {
-                            displayText = `${sub?.subject_name || ''} (${tch?.full_name || ''})`;
-                          } else {
-                            displayText = formatSubjectShortName(sub?.subject_name, sub?.subject_code);
-                          }
-                        }
 
                         return (
-                          <td
-                            key={`cell-${cls.id}-${slot.day}-${slot.session}-${slot.period}`}
-                            onClick={() => handleOpenQuickFix(cls.id, slot.day, slot.session, slot.period, entry, cellConflicts[0])}
-                            title={
-                              hasConflict
-                                ? `⚠️ CẢNH BÁO: ${cellConflicts.map((c) => c.message).join(' | ')} (Click để sửa ngay)`
-                                : entry
-                                ? `${sub?.subject_name} • GV: ${tch?.full_name} (Click để sửa hoặc đổi vị trí)`
-                                : 'Ô trống (Click để thêm môn học)'
-                            }
-                            className={`p-1 text-center border-r border-slate-200 print:border-black align-middle cursor-pointer transition-all hover:ring-2 hover:ring-blue-500 hover:shadow-xs ${
-                              hasConflict
-                                ? 'bg-red-100 text-red-900 font-black ring-2 ring-red-500 animate-pulse'
-                                : entry
-                                ? isFlag
-                                  ? 'bg-red-50/80 text-red-800 font-extrabold print:bg-white'
-                                  : isHome
-                                  ? 'bg-indigo-50/80 text-indigo-800 font-extrabold print:bg-white'
-                                  : isMorning
-                                  ? 'hover:bg-blue-50'
-                                  : 'bg-blue-50/30 hover:bg-blue-100/50'
-                                : 'text-slate-300 print:text-black hover:bg-slate-100'
-                            }`}
-                          >
-                            {entry ? (
-                              <div className="flex flex-col items-center justify-center min-h-[30px] px-0.5 leading-tight group">
-                                <span
-                                  className={`font-black text-[11px] print:text-[9px] truncate max-w-full ${
-                                    isFlag ? 'text-red-700' : isHome ? 'text-indigo-700' : 'text-slate-900 print:text-black'
-                                  }`}
-                                >
-                                  {displayText}
-                                </span>
-                                {entry.academic_week_pattern === 'ODD' && (
-                                  <span className="text-[8px] px-1 bg-amber-100 text-amber-900 rounded font-black print:border print:border-black">
-                                    Tuần Lẻ
-                                  </span>
-                                )}
-                                {entry.academic_week_pattern === 'EVEN' && (
-                                  <span className="text-[8px] px-1 bg-purple-100 text-purple-900 rounded font-black print:border print:border-black">
-                                    Tuần Chẵn
-                                  </span>
-                                )}
-                                {hasConflict && (
-                                  <span className="no-print text-[8px] bg-red-600 text-white font-black px-1 rounded mt-0.5 animate-pulse">
-                                    Sửa lỗi ➔
-                                  </span>
-                                )}
-                              </div>
-                            ) : (
-                              <span className="text-slate-300 print:text-slate-400 text-[10px]">+</span>
-                            )}
-                          </td>
+                          <React.Fragment key={`cell-${cls.id}-${slot.day}-${slot.session}-${slot.period}`}>
+                            <td
+                              onClick={() => handleOpenQuickFix(cls.id, slot.day, slot.session, slot.period, entry, cellConflicts[0])}
+                              title={hasConflict ? `⚠️ ${cellConflicts.map((c) => c.message).join(' | ')}` : entry ? `${sub?.subject_name} (Click để sửa)` : 'Ô trống (Click để thêm môn học)'}
+                              className={`w-16 max-w-20 p-1 text-center border-r border-slate-200 print:border-black align-middle cursor-pointer hover:ring-2 hover:ring-blue-500 ${hasConflict ? 'bg-red-100 text-red-900 font-black' : entry && isFlag ? 'bg-red-50/80 text-red-800 print:bg-white' : !isMorning && entry ? 'bg-blue-50/30' : ''}`}
+                            >
+                              {entry ? <span className="block truncate font-black text-[10px] print:text-[8px]">{isFlag ? 'Chào cờ' : displayMode === 'FULL_NAME' ? (sub?.subject_name || '') : formatSubjectShortName(sub?.subject_name, sub?.subject_code)}</span> : <span className="text-slate-300 print:text-slate-400">+</span>}
+                              {entry && entry.academic_week_pattern !== 'EVERY' && <span className="block text-[8px] text-slate-500">{entry.academic_week_pattern === 'ODD' ? 'Lẻ' : 'Chẵn'}</span>}
+                            </td>
+                            <td
+                              onClick={() => handleOpenQuickFix(cls.id, slot.day, slot.session, slot.period, entry, cellConflicts[0])}
+                              title={entry ? `GV: ${tch?.full_name || 'Chưa phân công'}` : 'Ô trống'}
+                              className={`w-16 max-w-20 p-1 text-center border-r border-slate-200 print:border-black align-middle cursor-pointer hover:ring-2 hover:ring-blue-500 ${hasConflict ? 'bg-red-100 text-red-900' : !isMorning && entry ? 'bg-blue-50/30' : ''}`}
+                            >
+                              {entry && displayMode !== 'SUBJECT_ONLY' ? <span className="block truncate text-[10px] print:text-[8px]">{isFlag ? '' : displayMode === 'FULL_NAME' ? tch?.full_name : formatTeacherShortName(tch?.full_name)}</span> : null}
+                              {hasConflict && <span className="no-print text-[8px] font-bold text-red-700">!</span>}
+                            </td>
+                          </React.Fragment>
                         );
                       })}
                     </tr>
@@ -840,9 +857,7 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
                   <th className="p-2 w-14 border-r border-slate-700 print:border-black bg-slate-950 print:bg-slate-300 sticky left-0 z-20">
                     Thứ
                   </th>
-                  <th className="p-2 w-12 border-r border-slate-700 print:border-black bg-slate-950 print:bg-slate-300">
-                    Buổi
-                  </th>
+                  {showSessionColumn && <th className="p-2 w-12 border-r border-slate-700 print:border-black bg-slate-950 print:bg-slate-300">Buổi</th>}
                   <th className="p-2 w-10 border-r border-slate-700 print:border-black bg-slate-950 print:bg-slate-300">
                     Tiết
                   </th>
@@ -865,7 +880,7 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
                 </tr>
 
                 <tr className="bg-slate-800 text-slate-200 print:bg-slate-100 print:text-black text-center font-bold border-b border-slate-400 print:border-black text-[10px]">
-                  <th colSpan={3} className="p-1 border-r border-slate-700 print:border-black bg-slate-900 print:bg-slate-200 text-right pr-2">
+                  <th colSpan={showSessionColumn ? 3 : 2} className="p-1 border-r border-slate-700 print:border-black bg-slate-900 print:bg-slate-200 text-right pr-2">
                     Tổng số tiết dạy:
                   </th>
                   {filteredTeachers.map((tch) => {
@@ -907,7 +922,7 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
                         </td>
                       )}
 
-                      {slot.isFirstRowOfSession && (
+                      {showSessionColumn && slot.isFirstRowOfSession && (
                         <td
                           rowSpan={slot.sessionRowsCount}
                           className={`p-1.5 font-bold text-[11px] text-center border-r border-slate-300 print:border-black align-middle ${
@@ -1080,7 +1095,6 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
                         const sub = entry ? subjects.find((s) => s.id === entry.subject_id) : null;
                         const tch = entry ? teachers.find((t) => t.id === entry.teacher_id) : null;
                         const isFlag = col.day === 'MON' && col.session === 'MORNING' && col.period === 1;
-                        const isHome = col.day === 'FRI' && col.session === 'MORNING' && col.period === 5;
 
                         return (
                           <td
@@ -1096,7 +1110,7 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
                           >
                             {entry ? (
                               <span className="font-bold text-[10px] text-slate-900 block truncate">
-                                {formatEntryCell(sub?.subject_name, sub?.subject_code, tch?.full_name, isFlag, isHome)}
+                                {formatEntryCell(sub?.subject_name, sub?.subject_code, tch?.full_name, isFlag, false)}
                               </span>
                             ) : (
                               <span className="text-slate-300">+</span>
@@ -1133,8 +1147,48 @@ export const MasterTimetableView: React.FC<MasterTimetableViewProps> = ({
         </div>
       </div>
 
+      {!readOnly && isConfirmClearOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4" role="presentation">
+          <section
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="clear-timetable-title"
+            aria-describedby="clear-timetable-description"
+            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl"
+          >
+            <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-red-100 text-red-600">
+              <AlertTriangle className="h-6 w-6" />
+            </div>
+            <h2 id="clear-timetable-title" className="mb-2 text-center text-base font-bold text-slate-900">
+              Làm sạch toàn bộ thời khóa biểu cũ?
+            </h2>
+            <p id="clear-timetable-description" className="mb-5 text-center text-sm text-slate-600">
+              Thao tác này sẽ xóa {db.timetableEntries?.length || 0} tiết và {db.timetableVersions?.length || 0} phiên bản TKB.
+              Danh sách lớp, giáo viên, môn học và phân công vẫn được giữ nguyên.
+            </p>
+            <div className="flex justify-end gap-2 border-t border-slate-200 pt-4">
+              <button
+                type="button"
+                onClick={() => setIsConfirmClearOpen(false)}
+                className="rounded-lg bg-slate-100 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-200"
+              >
+                Hủy bỏ
+              </button>
+              <button
+                type="button"
+                onClick={handleClearTimetable}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700"
+              >
+                <Trash2 className="h-4 w-4" />
+                Xác nhận làm sạch
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
       {/* Interactive Conflict & Cell Quick-Fix Modal */}
-      {quickFixState.isOpen && (
+      {!readOnly && quickFixState.isOpen && (
         <ConflictQuickFixModal
           key={`quickfix-${quickFixState.classId || ''}-${quickFixState.teacherId || ''}-${quickFixState.day || ''}-${quickFixState.session || ''}-${quickFixState.period || 0}-${quickFixState.entry?.id || ''}-${quickFixState.conflict?.id || ''}`}
           isOpen={quickFixState.isOpen}

@@ -1,4 +1,4 @@
-import * as XLSX from 'xlsx';
+import * as XLSX from 'xlsx-js-style';
 import { Teacher, ClassItem, Subject, Room, TeachingAssignment } from '../types';
 import { StorageService } from '../db/storage';
 
@@ -7,14 +7,79 @@ export interface ImportPreviewResult {
   validRows: any[];
   invalidRows: { row: number; data: any; errors: string[] }[];
   totalCount: number;
+  message?: string;
 }
 
 export class ExcelImportService {
   public static async parseExcelFile(file: File, type: ImportPreviewResult['type'], storage: StorageService): Promise<ImportPreviewResult> {
     const data = await file.arrayBuffer();
     const workbook = XLSX.read(data, { type: 'array' });
-    const firstSheetName = workbook.SheetNames[0];
-    const worksheet = workbook.Sheets[firstSheetName];
+    const matrixSheetName = type === 'ASSIGNMENTS'
+      ? workbook.SheetNames.find((name) => name === 'Bo_Tri_Lop')
+      : undefined;
+    let firstSheetName = matrixSheetName || workbook.SheetNames[0];
+    let worksheet = workbook.Sheets[firstSheetName];
+    if (matrixSheetName) {
+      const matrix: any[][] = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
+      const headers = matrix[0] || [];
+      const hasMatrixEntries = matrix.slice(1).some((row) =>
+        row.slice(2).some((value: any) => String(value ?? '').trim() !== '')
+      );
+      if (!hasMatrixEntries) {
+        // The downloadable workbook also keeps the original row-based PCCM sheet.
+        // Use it when the matrix is blank so filling either supported sheet works.
+        const rowSheetName = workbook.SheetNames.find((name) => name === 'Phan_Cong_Chuyen_Mon');
+        if (rowSheetName) {
+          firstSheetName = rowSheetName;
+          worksheet = workbook.Sheets[firstSheetName];
+        } else {
+          return {
+            type,
+            validRows: [],
+            invalidRows: [],
+            totalCount: 0,
+            message: 'Sheet "Bo_Tri_Lop" đang trống. Hãy nhập mã theo dạng MÃ_MÔN/MÃ_GV vào các ô tương ứng với lớp rồi import lại.',
+          };
+        }
+      } else {
+      const grouped = new Map<string, { classCode: string; subjectCode: string; teacherCode: string; periods: number; firstRow: number }>();
+      const invalidRows: { row: number; data: any; errors: string[] }[] = [];
+      const db = storage.getDB();
+      matrix.slice(1).forEach((row, rowIndex) => {
+        headers.slice(2).forEach((header: any, classIndex: number) => {
+          const value = String(row[classIndex + 2] ?? '').trim();
+          if (!value) return;
+          const match = value.match(/^\s*([\w-]+)\s*[\/|]\s*([\w-]+)\s*$/);
+          if (!match) {
+            invalidRows.push({ row: rowIndex + 2, data: { lop: header, noiDung: value }, errors: ['Ô phải có dạng MÃ_MÔN/MÃ_GV (VD: TOAN/GV01)'] });
+            return;
+          }
+          const classCode = String(header ?? '').trim();
+          const subjectCode = match[1].toUpperCase();
+          const teacherCode = match[2];
+          const foundClass = db.classes.find((c) => c.class_code.toLowerCase() === classCode.toLowerCase());
+          const foundTeacher = db.teachers.find((t) => t.teacher_code.toLowerCase() === teacherCode.toLowerCase());
+          const foundSub = db.subjects.find((s) => s.subject_code.toLowerCase() === subjectCode.toLowerCase());
+          const errors = [!foundClass && `Không tìm thấy lớp "${classCode}"`, !foundTeacher && `Không tìm thấy GV "${teacherCode}"`, !foundSub && `Không tìm thấy môn "${subjectCode}"`].filter(Boolean) as string[];
+          if (errors.length) {
+            invalidRows.push({ row: rowIndex + 2, data: { lop: classCode, noiDung: value }, errors });
+            return;
+          }
+          const key = `${foundClass!.id}|${foundSub!.id}|${foundTeacher!.id}`;
+          const existing = grouped.get(key);
+          if (existing) existing.periods += 1;
+          else grouped.set(key, { classCode, subjectCode: foundSub!.subject_code, teacherCode, periods: 1, firstRow: rowIndex + 2 });
+        });
+      });
+      const validRows: TeachingAssignment[] = Array.from(grouped.values()).map(({ classCode, subjectCode, teacherCode, periods }) => {
+        const cls = db.classes.find((c) => c.class_code.toLowerCase() === classCode.toLowerCase())!;
+        const sub = db.subjects.find((s) => s.subject_code.toLowerCase() === subjectCode.toLowerCase())!;
+        const teacher = db.teachers.find((t) => t.teacher_code.toLowerCase() === teacherCode.toLowerCase())!;
+        return { id: `asg-${cls.id}-${sub.subject_code.toLowerCase()}`, class_id: cls.id, teacher_id: teacher.id, subject_id: sub.id, periods_per_week: periods, active: true };
+      });
+      return { type, validRows, invalidRows, totalCount: matrix.slice(1).length };
+      }
+    }
     const rawJson: any[] = XLSX.utils.sheet_to_json(worksheet, { defval: '' });
 
     const db = storage.getDB();
@@ -340,41 +405,17 @@ export class ExcelImportService {
       { id: 's6', subject_code: 'TIN', subject_name: 'Tin học', default_periods_per_week: 2, allowed_session: 'AFTERNOON' },
     ];
 
-    // Sheet 1: Dữ liệu mẫu Phân công chuyên môn
-    const asgRows: any[][] = [
-      ['Mã lớp', 'Tên lớp', 'Mã môn', 'Tên môn', 'Mã GV', 'Họ và tên GV', 'Số tiết', 'Ghi chú'],
-    ];
-
-    // Tạo các dòng mẫu đại diện từ lớp 6A1 đến 9A1
-    classes.slice(0, 4).forEach((cls) => {
-      subjects.slice(0, 6).forEach((sub, sIdx) => {
-        const t = teachers[sIdx % teachers.length];
-        const periods = (sub as any).periods_per_grade?.[cls.grade] ?? sub.default_periods_per_week ?? 4;
-        asgRows.push([
-          cls.class_code,
-          cls.class_name,
-          sub.subject_code,
-          sub.subject_name,
-          t.teacher_code,
-          t.full_name,
-          periods,
-          `Phân công mẫu GDPT 2018 (Khối ${cls.grade})`,
-        ]);
-      });
+    // Ma trận xếp theo thứ/tiết, mỗi cột là một lớp. Ô nhập theo dạng MÃ_MÔN/MÃ_GV.
+    const matrixRows: any[][] = [['Thứ', 'Tiết', ...classes.map((c) => c.class_code)]];
+    ['Thứ 2', 'Thứ 3', 'Thứ 4', 'Thứ 5', 'Thứ 6'].forEach((day) => {
+      for (let period = 1; period <= 9; period += 1) {
+        matrixRows.push([day, period, ...classes.map(() => '')]);
+      }
     });
-
-    const wsAsg = XLSX.utils.aoa_to_sheet(asgRows);
-    wsAsg['!cols'] = [
-      { wch: 12 },
-      { wch: 16 },
-      { wch: 12 },
-      { wch: 22 },
-      { wch: 12 },
-      { wch: 24 },
-      { wch: 12 },
-      { wch: 35 },
-    ];
-    XLSX.utils.book_append_sheet(wb, wsAsg, 'Phan_Cong_Chuyen_Mon');
+    const wsMatrix = XLSX.utils.aoa_to_sheet(matrixRows);
+    wsMatrix['!cols'] = [{ wch: 14 }, { wch: 8 }, ...classes.map(() => ({ wch: 16 }))];
+    wsMatrix['!freeze'] = { xSplit: 2, ySplit: 1 };
+    XLSX.utils.book_append_sheet(wb, wsMatrix, 'Bo_Tri_Lop');
 
     // Sheet 2: Danh mục mã Lớp học để tra cứu
     const classRows: any[][] = [['Mã lớp', 'Tên lớp', 'Khối', 'Sĩ số']];
@@ -414,22 +455,32 @@ export class ExcelImportService {
     wsSubjects['!cols'] = [{ wch: 12 }, { wch: 24 }, { wch: 22 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 12 }];
     XLSX.utils.book_append_sheet(wb, wsSubjects, 'Danh_Muc_Mon_Hoc_PPCT');
 
-    // Sheet 5: Hướng dẫn nhập liệu
+    // Sheet 5: PCCM dạng từng dòng, tương thích với luồng import truyền thống.
+    const assignmentRows: any[][] = [
+      ['Mã lớp', 'Mã GV', 'Mã môn', 'Số tiết'],
+      ['', '', '', ''],
+    ];
+    const wsAssignments = XLSX.utils.aoa_to_sheet(assignmentRows);
+    wsAssignments['!cols'] = [{ wch: 14 }, { wch: 14 }, { wch: 16 }, { wch: 12 }];
+    wsAssignments['!freeze'] = { xSplit: 0, ySplit: 1 };
+    XLSX.utils.book_append_sheet(wb, wsAssignments, 'Phan_Cong_Chuyen_Mon');
+
+    // Sheet 6: Hướng dẫn nhập liệu
     const instructions = [
       ['HƯỚNG DẪN NHẬP DỮ LIỆU PHÂN CÔNG CHUYÊN MÔN (PCCM)'],
       [''],
-      ['1. Cột "Mã lớp" (Bắt buộc): Trùng khớp chính xác với Sheet "Danh_Muc_Lop_Hoc" (VD: 6A1, 7A1, 8A1...).'],
-      ['2. Cột "Mã môn" (Bắt buộc): Trùng khớp chính xác với Sheet "Danh_Muc_Mon_Hoc_PPCT" (VD: TOAN, VAN, ANH...).'],
-      ['3. Cột "Mã GV" (Bắt buộc): Trùng khớp chính xác với Sheet "Danh_Muc_Giao_Vien" (VD: GV01, GV02...).'],
-      ['4. Cột "Số tiết" (Bắt buộc): Số tiết/tuần môn học đó dạy cho lớp (VD: 4, 3, 2, 1).'],
-      ['5. Các cột "Tên lớp", "Tên môn", "Họ và tên GV", "Ghi chú" dùng để người dùng dễ theo dõi.'],
-      ['6. Sau khi điền xong bảng, lưu file Excel và vào hệ thống bấm "Import Excel" tại mục Phân công chuyên môn.'],
+      ['Có thể nhập theo MỘT trong hai cách dưới đây rồi import file. Nếu cả hai sheet đều có dữ liệu, hệ thống ưu tiên sheet "Bo_Tri_Lop".'],
+      ['CÁCH 1 — MA TRẬN (sheet "Bo_Tri_Lop"): Hàng là thứ/tiết, cột là mã lớp. Nhập mỗi ô theo dạng MÃ_MÔN/MÃ_GV (VD: TOAN/GV01); mỗi ô tính là 1 tiết/tuần. Hệ thống cộng số ô theo lớp-môn-giáo viên.'],
+      ['Giữ nguyên hai cột đầu "Thứ", "Tiết"; thay mã lớp trên hàng tiêu đề bằng mã lớp có trong hệ thống.'],
+      ['CÁCH 2 — TỪNG DÒNG (sheet "Phan_Cong_Chuyen_Mon"): Mỗi dòng gồm Mã lớp, Mã GV, Mã môn, Số tiết. Ví dụ: 6A1 | GV01 | TOAN | 4.'],
+      ['Mã lớp, mã giáo viên và mã môn phải tồn tại trong hệ thống; xem các sheet danh mục để tra cứu. Số tiết phải là số lớn hơn 0.'],
+      ['Không sửa tên sheet hoặc tên cột. Lưu file và chọn Import Excel tại mục Phân công chuyên môn.'],
     ];
     const wsInstructions = XLSX.utils.aoa_to_sheet(instructions);
     wsInstructions['!cols'] = [{ wch: 85 }];
     XLSX.utils.book_append_sheet(wb, wsInstructions, 'Huong_Dan_Nhap_Lieu');
 
-    XLSX.writeFile(wb, 'Mau_Phan_Cong_Chuyen_Mon_TKB.xlsx');
+    XLSX.writeFile(wb, 'Mau_Phan_Cong_Chuyen_Mon_Ma_Tran_TKB.xlsx');
   }
 
   /**

@@ -1,4 +1,8 @@
 node_modules/
+solver/.venv/
+__pycache__/
+*.py[cod]
+outputs/
 build/
 dist/
 coverage/

@@ -43,6 +43,14 @@ export interface LessonUnit {
   isFixed?: boolean;
 }
 
+const isAfternoonOnlySubject = (subject: Subject): boolean => {
+  const code = subject.subject_code?.toUpperCase();
+  const name = subject.subject_name.toLowerCase();
+  return subject.id === 'sub-tin' || code === 'TIN' || name.includes('tin') ||
+    subject.id === 'sub-gdtc' || code === 'GDTC' || name.includes('thể dục') || name.includes('thể chất') ||
+    subject.id === 'sub-hdtn' || code === 'HDTN' || name.includes('trải nghiệm');
+};
+
 export interface Slot {
   day: DayOfWeek;
   session: SessionType;
@@ -55,9 +63,12 @@ export interface PartialRescheduleScope {
   targetId?: string | number; // e.g. grade 6, classId 'class-6a1', teacherId 'gv-an'
 }
 
+export type CpSatProgress = (phase: string, message: string) => void;
+
 export class SchedulingEngine {
   private storage: StorageService;
   private morningPeriods: number = 5;
+  private morningPeriodsByDay: Partial<Record<DayOfWeek, number>> = {};
   private afternoonPeriods: number = 4;
   private schoolDays: DayOfWeek[] = ['MON', 'TUE', 'WED', 'THU', 'FRI'];
   private allSlots: Slot[] = [];
@@ -67,9 +78,17 @@ export class SchedulingEngine {
     this.initializeSlots();
   }
 
+  private requiredMorningPeriods(day: DayOfWeek, grade?: number): number {
+    if (this.morningPeriodsByDay[day] !== undefined) return this.morningPeriodsByDay[day]!;
+    return grade !== 8 && (day === 'WED' || day === 'FRI')
+      ? Math.min(4, this.morningPeriods)
+      : this.morningPeriods;
+  }
+
   private initializeSlots() {
     const settings = this.storage.getSchoolSettings();
-    this.morningPeriods = settings.morning_periods || 5;
+    this.morningPeriodsByDay = settings.morning_periods_by_day || {};
+    this.morningPeriods = Math.max(settings.morning_periods || 5, ...Object.values(this.morningPeriodsByDay).filter((value): value is number => value !== undefined));
     this.afternoonPeriods = settings.afternoon_periods || 4;
     this.schoolDays = settings.school_days || ['MON', 'TUE', 'WED', 'THU', 'FRI'];
 
@@ -94,6 +113,155 @@ export class SchedulingEngine {
     return this.allSlots;
   }
 
+  /** Solve the complete timetable through the local Python OR-Tools service. */
+  public async generateTimetableWithCpSat(
+    scope: PartialRescheduleScope = { type: 'ALL' },
+    customConfig?: Partial<SchedulingConfig>,
+    onProgress?: CpSatProgress
+  ): Promise<SchedulingResult> {
+    const started = performance.now();
+    const fetchSolver = async (url: string, init?: RequestInit): Promise<Response> => {
+      try {
+        return await fetch(url, init);
+      } catch (error) {
+        if (error instanceof TypeError && /fetch/i.test(error.message)) {
+          throw new Error(
+            'Không kết nối được dịch vụ CP-SAT tại cổng 8010. Hãy khởi chạy ứng dụng bằng `npm run dev` và kiểm tra cửa sổ terminal xem bộ giải Python có báo lỗi không.'
+          );
+        }
+        throw error;
+      }
+    };
+    const submit = await fetchSolver('/solver/solve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        database: this.storage.getDB(),
+        scope,
+        config: customConfig || {},
+        time_limit_seconds: 300,
+      }),
+    });
+    if (!submit.ok) {
+      const details = await submit.json().catch(() => ({}));
+      throw new Error(details.error || `Dịch vụ CP-SAT trả mã HTTP ${submit.status}.`);
+    }
+    const { job_id: jobId } = await submit.json() as { job_id: string };
+    if (!jobId) throw new Error('Dịch vụ CP-SAT không trả mã lượt giải.');
+
+    let response: any;
+    const deadline = Date.now() + 7 * 60 * 1000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => window.setTimeout(resolve, 700));
+      const poll = await fetchSolver(`/solver/jobs/${encodeURIComponent(jobId)}`);
+      if (!poll.ok) throw new Error(`Không đọc được tiến độ CP-SAT (HTTP ${poll.status}).`);
+      response = await poll.json();
+      onProgress?.(response.phase || 'SOLVING', response.message || 'Đang giải mô hình ràng buộc.');
+      if (response.status === 'completed') break;
+      if (response.status === 'failed') throw new Error(response.message || 'Dịch vụ CP-SAT gặp lỗi.');
+    }
+    if (response?.status !== 'completed' || !response.result) {
+      throw new Error('Dịch vụ CP-SAT quá thời gian chờ. Hãy kiểm tra dịch vụ solver rồi chạy lại.');
+    }
+
+    const solved = response.result as {
+      status: SchedulingResult['solver_status'];
+      entries: TimetableEntry[];
+      unassigned_reasons: SchedulingResult['unassigned_reasons'];
+      total_required: number;
+      solver_diagnostics: string[];
+      attempts_count: number;
+      wall_time_seconds: number;
+      objective_value: number | null;
+      best_bound: number | null;
+    };
+    const entries = (solved.entries || []).map((entry) => ({ ...entry, version_id: 'pending-version' }));
+    const conflicts = this.detectConflicts(entries);
+    const unassigned = solved.unassigned_reasons || [];
+    const classGapPassed = !conflicts.some((conflict) => conflict.code === 'CLASS_WINDOW_GAP');
+    const periodOnePassed = !conflicts.some((conflict) => conflict.code === 'STUDENT_LATE_START');
+    const uniformPassed = !conflicts.some((conflict) => conflict.code === 'CLASS_DAILY_PERIOD_COUNT');
+    const tinSubjectIds = new Set(this.storage.getDB().subjects.filter((subject) =>
+      subject.subject_code?.toUpperCase() === 'TIN' || subject.subject_name.toLowerCase().includes('tin học')
+    ).map((subject) => subject.id));
+    const gdtcSubjectIds = new Set(this.storage.getDB().subjects.filter((subject) =>
+      subject.subject_code?.toUpperCase() === 'GDTC' || subject.subject_name.toLowerCase().includes('thể dục') || subject.subject_name.toLowerCase().includes('thể chất')
+    ).map((subject) => subject.id));
+    let tinGdtcPassed = true;
+    for (const cls of this.storage.getDB().classes.filter((item) => item.active)) {
+      const classEntries = entries.filter((entry) => entry.class_id === cls.id);
+      const tinDays = new Set(classEntries.filter((entry) => tinSubjectIds.has(entry.subject_id)).map((entry) => entry.day_of_week));
+      const gdtcDays = new Set(classEntries.filter((entry) => gdtcSubjectIds.has(entry.subject_id)).map((entry) => entry.day_of_week));
+      if (tinDays.size && gdtcDays.size && !Array.from(tinDays).some((day) => gdtcDays.has(day))) tinGdtcPassed = false;
+    }
+    const zeroIssuesPassed = conflicts.length === 0 && unassigned.length === 0;
+    const passed = zeroIssuesPassed && classGapPassed && periodOnePassed && uniformPassed && tinGdtcPassed;
+    const verification = {
+      passed_all_mandatory_rules: passed,
+      rule_p1_start_passed: periodOnePassed,
+      rule_contiguous_blocks_passed: classGapPassed,
+      rule_uniform_4_periods_passed: uniformPassed,
+      rule_tin_gdtc_same_day_passed: tinGdtcPassed,
+      rule_zero_conflicts_passed: zeroIssuesPassed,
+      violations_summary: [
+        ...conflicts.map((conflict) => conflict.message),
+        ...(unassigned.length ? [`Còn ${unassigned.length} nhóm tiết chưa xếp được.`] : []),
+        ...(!tinGdtcPassed ? ['Tin học và GDTC chưa được bố trí cùng ngày cho một hoặc nhiều lớp.'] : []),
+      ],
+    };
+    const db = this.storage.getDB();
+    const classes = db.classes.filter((item) => item.active);
+    const teachers = db.teachers.filter((item) => item.active);
+    const totalRequired = solved.total_required || 0;
+    const missingRequired = unassigned.reduce(
+      (sum, item) => sum + (item.missing_required_periods ?? item.missing_periods), 0,
+    );
+    const scheduledRequired = Math.max(0, totalRequired - missingRequired);
+    const metrics = this.calculateMetrics(entries, totalRequired, classes, teachers);
+    metrics.total_periods_required = totalRequired;
+    metrics.total_periods_scheduled = scheduledRequired;
+    metrics.completion_percentage = totalRequired > 0
+      ? Math.round((scheduledRequired / totalRequired) * 100)
+      : 100;
+    const versionId = `ver-${Date.now()}`;
+    const versionRecord: TimetableVersion = {
+      id: versionId,
+      version_code: `V${db.timetableVersions.length + 1}.0`,
+      version_name: `CP-SAT ${new Date().toLocaleDateString('vi-VN')} (${new Date().toLocaleTimeString('vi-VN')})`,
+      school_year: db.schoolSettings.school_year,
+      semester: db.schoolSettings.semester,
+      description: `OR-Tools CP-SAT ${solved.status || 'UNKNOWN'} • ${metrics.completion_percentage}% • ${Math.round(solved.wall_time_seconds * 10) / 10}s`,
+      score: metrics.score,
+      metrics,
+      is_active: passed,
+      created_by: 'OR-Tools CP-SAT',
+      created_at: new Date().toISOString(),
+    };
+    entries.forEach((entry) => { entry.version_id = versionId; });
+    this.storage.saveTimetableVersion(versionRecord, entries, passed);
+
+    return {
+      success: passed,
+      version_id: versionId,
+      scheduled_count: entries.length,
+      unscheduled_count: unassigned.reduce((sum, item) => sum + item.missing_periods, 0),
+      total_required: totalRequired,
+      completion_percentage: metrics.completion_percentage,
+      metrics,
+      unassigned_reasons: unassigned,
+      conflicts,
+      execution_time_ms: Math.round(performance.now() - started),
+      attempts_count: solved.attempts_count,
+      solver_diagnostics: [
+        ...(solved.solver_diagnostics || []),
+        `CP-SAT status: ${solved.status || 'UNKNOWN'}${solved.objective_value == null ? '' : ` • mục tiêu ${solved.objective_value} • cận ${solved.best_bound}`}.`,
+        ...(!passed ? ['Lịch chưa đạt được lưu thành bản nháp; phiên đang hoạt động được giữ nguyên.'] : []),
+      ],
+      solver_status: solved.status || 'UNKNOWN',
+      verification_status: verification,
+    };
+  }
+
   /**
    * Main Automatic Timetable Generator
    */
@@ -113,7 +281,12 @@ export class SchedulingEngine {
     const assignments = db.teachingAssignments.filter((a) => a.active);
     const requirements = db.teachingRequirements;
     const teacherAvail = db.teacherAvailability;
-    const fixedPeriods = db.fixedPeriods;
+    const classAvail = db.classAvailability || [];
+    const isHomeroomSubject = (subjectId: string) => {
+      const subject = db.subjects.find((item) => item.id === subjectId);
+      return subject?.subject_code?.toUpperCase() === 'SHL' || subject?.subject_name.toLowerCase().includes('sinh hoạt lớp') === true;
+    };
+    const fixedPeriods = db.fixedPeriods.filter((period) => period.type !== 'HOMEROOM' && !isHomeroomSubject(period.subject_id || ''));
     const activeVersion = db.timetableVersions.find((v) => v.is_active) || db.timetableVersions[0];
     const existingEntries = activeVersion
       ? db.timetableEntries.filter((e) => e.version_id === activeVersion.id)
@@ -133,7 +306,9 @@ export class SchedulingEngine {
       const cls = classMap.get(entry.class_id);
       let keep = false;
 
-      if (entry.locked || entry.source === 'FIXED') {
+      if (isHomeroomSubject(entry.subject_id)) {
+        keep = false;
+      } else if (entry.locked || entry.source === 'FIXED') {
         keep = true;
       } else if (scope.type === 'GRADE' && cls && cls.grade !== Number(scope.targetId)) {
         keep = true;
@@ -152,7 +327,7 @@ export class SchedulingEngine {
       }
     });
 
-    // Step 2: Add Global Fixed Periods if not already added (Chào cờ, Sinh hoạt lớp)
+    // Step 2: Add remaining global fixed periods, such as Monday assembly.
     classes.forEach((cls, clsIndex) => {
       fixedPeriods.forEach((fp) => {
         if (!fp.class_id || fp.class_id === cls.id) {
@@ -164,9 +339,6 @@ export class SchedulingEngine {
               if (fp.type === 'FLAG_CEREMONY' || (fp.day_of_week === 'MON' && fp.period === 1)) {
                 const flagSub = subjects.find((s) => s.subject_code === 'CHAO_CO' || s.subject_name.toLowerCase().includes('chào cờ'));
                 subId = flagSub ? flagSub.id : subjects[0]?.id || '';
-              } else if (fp.type === 'HOMEROOM' || (fp.day_of_week === 'FRI' && fp.period === 5)) {
-                const shlSub = subjects.find((s) => s.subject_code === 'SHL' || s.subject_name.toLowerCase().includes('sinh hoạt'));
-                subId = shlSub ? shlSub.id : subjects[0]?.id || '';
               } else {
                 subId = subjects[0]?.id || '';
               }
@@ -210,7 +382,7 @@ export class SchedulingEngine {
         if (rule.target_scope === 'GRADE' && rule.target_grades && !rule.target_grades.includes(cls.grade)) {
           return;
         }
-        if (rule.target_scope === 'CLASS' && rule.target_class_ids && !rule.target_class_ids.includes(cls.id)) {
+        if (rule.target_scope === 'CLASS' && !rule.target_class_ids?.includes(cls.id)) {
           return;
         }
 
@@ -224,7 +396,7 @@ export class SchedulingEngine {
 
         for (let pOffset = 0; pOffset < rule.periods_count; pOffset++) {
           const currentPeriod = rule.start_period + pOffset;
-          const maxP = rule.session === 'MORNING' ? this.morningPeriods : this.afternoonPeriods;
+          const maxP = rule.session === 'MORNING' ? (this.morningPeriodsByDay[rule.day_of_week] ?? this.morningPeriods) : this.afternoonPeriods;
           if (currentPeriod > maxP) break;
 
           const key = `EVERY_${rule.day_of_week}_${rule.session}_${currentPeriod}_${cls.id}`;
@@ -271,15 +443,23 @@ export class SchedulingEngine {
       const tch = teacherMap.get(asg.teacher_id);
       const sub = subjectMap.get(asg.subject_id);
       if (!cls || !tch || !sub) return;
+      if (sub.subject_code?.toUpperCase() === 'SHL' || sub.subject_name.toLowerCase().includes('sinh hoạt lớp')) return;
 
       const req = requirements.find((r) => r.assignment_id === asg.id);
       const periodsPerCycle = req?.periods_per_cycle ?? asg.periods_per_week;
       const weekPatternType = req?.week_pattern ?? 'EVERY_WEEK';
       const allowDouble = req?.allow_double_period ?? sub.allow_double_period ?? false;
       
-      // Strict Session Enforcement: If subject is configured as MORNING or AFTERNOON, it takes absolute precedence
+      const isTinSubject = sub.id === 'sub-tin' || sub.subject_code?.toUpperCase() === 'TIN' || sub.subject_name.toLowerCase().includes('tin');
+      const isGdtcSub = sub.id === 'sub-gdtc' || sub.subject_code?.toUpperCase() === 'GDTC' || sub.subject_name.toLowerCase().includes('thể dục') || sub.subject_name.toLowerCase().includes('thể chất');
+      const isHdtnSub = sub.subject_code === 'HDTN' || sub.id === 'sub-hdtn' || asg.subject_id === 'sub-hdtn' || sub.subject_name.toLowerCase().includes('trải nghiệm');
+
+      // HĐTN, Tin and GDTC are school policy afternoon-only regardless of stale
+      // subject or assignment defaults that may still say MORNING.
       let allowedSession: 'MORNING' | 'AFTERNOON' | 'BOTH' = 'BOTH';
-      if (sub.allowed_session === 'MORNING' || req?.allowed_session === 'MORNING') {
+      if (isTinSubject || isGdtcSub || isHdtnSub) {
+        allowedSession = 'AFTERNOON';
+      } else if (sub.allowed_session === 'MORNING' || req?.allowed_session === 'MORNING') {
         allowedSession = 'MORNING';
       } else if (sub.allowed_session === 'AFTERNOON' || req?.allowed_session === 'AFTERNOON') {
         allowedSession = 'AFTERNOON';
@@ -297,20 +477,20 @@ export class SchedulingEngine {
       }
 
       const maxPerSession = req?.max_periods_per_session ?? sub.max_periods_per_session ?? 2;
-
       // Count already scheduled periods for this assignment in finalEntries
       const alreadyScheduled = finalEntries.filter(
         (e) => e.class_id === asg.class_id && e.subject_id === asg.subject_id && e.teacher_id === asg.teacher_id
       ).length;
 
       let remainingPeriods = periodsPerCycle - alreadyScheduled;
-      totalPeriodsRequired += periodsPerCycle;
-
       if (remainingPeriods <= 0) return;
 
       let targetPattern: AcademicWeekPattern = 'EVERY';
       if (weekPatternType === 'ODD_WEEK') targetPattern = 'ODD';
       if (weekPatternType === 'EVEN_WEEK') targetPattern = 'EVEN';
+      // Only Tin học alternates by week. Ignore stale chẵn/lẻ settings for
+      // GDTC and every other subject; their lessons recur every week.
+      if (!isTinSubject) targetPattern = 'EVERY';
 
       // Divide remaining periods into units (Double periods first if allowed, then Singles)
       let count = remainingPeriods;
@@ -318,8 +498,7 @@ export class SchedulingEngine {
 
       // Case 0A: Tin học (1 tiết/tuần theo PPCT nhưng mỗi lần học 2 tiết liền, học 1 tuần nghỉ 1 tuần)
       // Khối 6 & 9 học Tuần Lẻ (ODD); Khối 7 & 8 học Tuần Chẵn (EVEN) -> hoàn toàn không đụng nhau!
-      const isTinSub = sub.id === 'sub-tin' || sub.subject_code?.toUpperCase() === 'TIN' || sub.subject_name.toLowerCase().includes('tin');
-      if (isTinSub) {
+      if (isTinSubject) {
         const tinBiweeklyPattern: AcademicWeekPattern = (cls.grade === 6 || cls.grade === 9) ? 'ODD' : 'EVEN';
         lessonUnitsToSchedule.push({
           id: `unit-${asg.id}-tin-biweekly-${unitIndex++}`,
@@ -345,7 +524,6 @@ export class SchedulingEngine {
       }
 
       // Case 0B: Thể dục (GDTC) học 2 tiết chéo buổi, không chặn sân bãi
-      const isGdtcSub = sub.id === 'sub-gdtc' || sub.subject_code?.toUpperCase() === 'GDTC' || sub.subject_name.toLowerCase().includes('thể dục') || sub.subject_name.toLowerCase().includes('thể chất');
       if (isGdtcSub && count >= 2) {
         lessonUnitsToSchedule.push({
           id: `unit-${asg.id}-gdtc-${unitIndex++}`,
@@ -379,15 +557,15 @@ export class SchedulingEngine {
           classId: asg.class_id,
           teacherId: asg.teacher_id,
           subjectId: asg.subject_id,
-          roomId: req?.room_id || sub.requires_room ? this.findDefaultRoomForSubject(sub, rooms) : cls.fixed_room_id,
+          roomId: cls.fixed_room_id,
           periodsCount: 3,
           weekPattern: targetPattern,
           allowedSession,
           preferredSession,
           allowDoublePeriod: true,
           maxPeriodsPerSession: 3,
-          requiresRoom: sub.requires_room,
-          roomTypeRequired: sub.room_type_required,
+          requiresRoom: false,
+          roomTypeRequired: undefined,
           subjectCode: sub.subject_code,
           subjectName: sub.subject_name,
           teacherName: tch.full_name,
@@ -405,15 +583,15 @@ export class SchedulingEngine {
             classId: asg.class_id,
             teacherId: asg.teacher_id,
             subjectId: asg.subject_id,
-            roomId: req?.room_id || sub.requires_room ? this.findDefaultRoomForSubject(sub, rooms) : cls.fixed_room_id,
+            roomId: cls.fixed_room_id,
             periodsCount: 2,
             weekPattern: targetPattern,
             allowedSession,
             preferredSession,
             allowDoublePeriod: true,
             maxPeriodsPerSession: maxPerSession,
-            requiresRoom: sub.requires_room,
-            roomTypeRequired: sub.room_type_required,
+            requiresRoom: false,
+            roomTypeRequired: undefined,
             subjectCode: sub.subject_code,
             subjectName: sub.subject_name,
             teacherName: tch.full_name,
@@ -430,15 +608,15 @@ export class SchedulingEngine {
           classId: asg.class_id,
           teacherId: asg.teacher_id,
           subjectId: asg.subject_id,
-          roomId: req?.room_id || sub.requires_room ? this.findDefaultRoomForSubject(sub, rooms) : cls.fixed_room_id,
+          roomId: cls.fixed_room_id,
           periodsCount: 1,
           weekPattern: targetPattern,
           allowedSession,
           preferredSession,
           allowDoublePeriod: false,
           maxPeriodsPerSession: maxPerSession,
-          requiresRoom: sub.requires_room,
-          roomTypeRequired: sub.room_type_required,
+          requiresRoom: false,
+          roomTypeRequired: undefined,
           subjectCode: sub.subject_code,
           subjectName: sub.subject_name,
           teacherName: tch.full_name,
@@ -448,6 +626,9 @@ export class SchedulingEngine {
       }
     });
 
+    // Count the effective periods the solver will place, after expanding
+    // Tin and multi-period lessons, plus entries already preserved in scope.
+    totalPeriodsRequired = finalEntries.length + lessonUnitsToSchedule.reduce((sum, unit) => sum + unit.periodsCount, 0);
     // Step 4: CSP Solver with MRV + Heuristic Optimization
     const activePairings = (db.crossSessionPairings || []).filter((p) => p.active);
     const pairedSubjectIdSet = new Set<string>();
@@ -527,11 +708,10 @@ export class SchedulingEngine {
       return true;
     };
 
-    const uniformFourPeriodDays: DayOfWeek[] =
-      config.four_period_morning_days && config.four_period_morning_days.length > 0
-        ? config.four_period_morning_days
-        : ['TUE', 'THU'];
-    const enforceUniformFourPeriodDays = config.enforce_uniform_four_period_days !== false;
+    const classMorningLimit = (classId: string, day: DayOfWeek) => {
+      const grade = classMap.get(classId)?.grade;
+      return this.requiredMorningPeriods(day, grade);
+    };
 
     // Self-verification function to check if generated timetable satisfies all strict rules
     const verifyTimetableQuality = (
@@ -555,32 +735,52 @@ export class SchedulingEngine {
       classes.forEach((cls) => {
         const classEntries = entries.filter((e) => e.class_id === cls.id);
 
-        // Check Tin & GDTC co-day alignment
-        const tinDays = new Set<DayOfWeek>();
-        const gdtcDays = new Set<DayOfWeek>();
-
-        classEntries.forEach((e) => {
-          if (isTinSub(e.subject_id)) tinDays.add(e.day_of_week);
-          if (isGdtcSub(e.subject_id)) gdtcDays.add(e.day_of_week);
+        // GDTC stays weekly. On Tin weeks the two double-period blocks are
+        // adjacent, with either order allowed (paired classes swap the order).
+        const classGdtcEntries = classEntries.filter((entry) => isGdtcSub(entry.subject_id));
+        if (classGdtcEntries.some((entry) => entry.academic_week_pattern !== 'EVERY')) {
+          rule_tin_gdtc_same_day_passed = false;
+          violations_summary.push(`Lớp ${cls.class_code}: GDTC phải học hằng tuần, không theo chu kỳ chẵn/lẻ.`);
+        }
+        ['ODD', 'EVEN'].forEach((weekPattern) => {
+          const activeEntries = classEntries.filter((entry) =>
+            entry.academic_week_pattern === 'EVERY' || entry.academic_week_pattern === weekPattern,
+          );
+          const weekTinEntries = activeEntries.filter((entry) => isTinSub(entry.subject_id));
+          const weekGdtcEntries = activeEntries.filter((entry) => isGdtcSub(entry.subject_id));
+          if (classGdtcEntries.length > 0 && weekGdtcEntries.length < 2) {
+            rule_tin_gdtc_same_day_passed = false;
+            violations_summary.push(`Lớp ${cls.class_code}: thiếu 2 tiết GDTC trong tuần ${weekPattern === 'ODD' ? 'lẻ' : 'chẵn'}.`);
+          }
+          if (weekTinEntries.length > 0) {
+            const tinDays = new Set(weekTinEntries.map((entry) => entry.day_of_week));
+            const pairedAdjacent = weekTinEntries.some((tinEntry) => {
+              const tinBlock = weekTinEntries.filter((entry) =>
+                entry.day_of_week === tinEntry.day_of_week && entry.session === tinEntry.session,
+              );
+              const tinStart = Math.min(...tinBlock.map((entry) => entry.period));
+              const tinEnd = Math.max(...tinBlock.map((entry) => entry.period));
+              return weekGdtcEntries.some((gdtcEntry) =>
+                gdtcEntry.day_of_week === tinEntry.day_of_week &&
+                gdtcEntry.session === 'AFTERNOON' &&
+                (gdtcEntry.period === tinEnd + 1 || gdtcEntry.period === tinStart - 2),
+              );
+            });
+            if (!pairedAdjacent) {
+              rule_tin_gdtc_same_day_passed = false;
+              violations_summary.push(`Lớp ${cls.class_code}: tuần ${weekPattern === 'ODD' ? 'lẻ' : 'chẵn'} phải xếp Tin và GDTC liền nhau trong cùng buổi chiều (${Array.from(tinDays).join(', ')}).`);
+            }
+          }
         });
 
-        if (tinDays.size > 0 && gdtcDays.size > 0) {
-          let hasCommonDay = false;
-          tinDays.forEach((td) => {
-            if (gdtcDays.has(td)) hasCommonDay = true;
-          });
-          if (!hasCommonDay) {
-            rule_tin_gdtc_same_day_passed = false;
-            violations_summary.push(`Lớp ${cls.class_code}: Tin học và Thể dục khác ngày (Tin: ${Array.from(tinDays).join(', ')}, GDTC: ${Array.from(gdtcDays).join(', ')})`);
-          }
-        }
-
-        // Check Morning P1 start, Contiguous block, Uniform 4 periods
-        ['EVERY', 'ODD', 'EVEN'].forEach((pat) => {
+        // Morning timetable structure is shared by both week types. Count each
+        // occupied morning slot once, even when its subject follows a cycle.
+        ['ODD', 'EVEN'].forEach((pat) => {
           this.schoolDays.forEach((day) => {
-            ['MORNING', 'AFTERNOON'].forEach((sess) => {
+            (['MORNING', 'AFTERNOON'] as const).forEach((sess) => {
+              if (sess === 'MORNING' && pat === 'EVEN') return;
               const sessionEntries = classEntries.filter(
-                (e) => (e.academic_week_pattern === 'EVERY' || e.academic_week_pattern === pat) &&
+                (e) => (sess === 'MORNING' || e.academic_week_pattern === 'EVERY' || e.academic_week_pattern === pat) &&
                        e.day_of_week === day &&
                        e.session === sess
               );
@@ -604,18 +804,14 @@ export class SchedulingEngine {
                   }
                 }
 
-                // Rule 3: Uniform 4 periods in Morning on TUE/THU
-                if (sess === 'MORNING' && enforceUniformFourPeriodDays) {
-                  if (uniformFourPeriodDays.includes(day)) {
-                    if (periods.includes(5)) {
-                      rule_uniform_4_periods_passed = false;
-                      violations_summary.push(`Lớp ${cls.class_code} (${day}): Ngày 4 tiết nhưng có Tiết 5`);
-                    }
-                    if (maxP !== 4) {
-                      rule_uniform_4_periods_passed = false;
-                      violations_summary.push(`Lớp ${cls.class_code} (${day}): Ngày 4 tiết nhưng chỉ học ${maxP} tiết`);
-                    }
-                  }
+              }
+
+              if (sess === 'MORNING' && pat === 'ODD') {
+                const required = this.requiredMorningPeriods(day, cls.grade);
+                const uniquePeriods = new Set(sessionEntries.map((entry) => entry.period));
+                if (uniquePeriods.size !== required || Array.from({ length: required }, (_, index) => index + 1).some((period) => !uniquePeriods.has(period))) {
+                  rule_uniform_4_periods_passed = false;
+                  violations_summary.push(`Lớp ${cls.class_code} (${day}): cần đủ ${required} tiết buổi sáng, hiện có ${uniquePeriods.size}.`);
                 }
               }
             });
@@ -650,18 +846,52 @@ export class SchedulingEngine {
       };
     };
 
+    // Estimate the static domain size for each unit. A narrow domain means fewer
+    // legal choices and should be explored before flexible lessons.
+    const estimateStaticDomainSize = (unit: LessonUnit): number => {
+      const sessions: SessionType[] = unit.allowedSession === 'MORNING'
+        ? ['MORNING']
+        : unit.allowedSession === 'AFTERNOON'
+          ? ['AFTERNOON']
+          : ['MORNING', 'AFTERNOON'];
+      const roomOptions = unit.requiresRoom
+        ? rooms.filter((room) => !unit.roomTypeRequired || room.room_type === unit.roomTypeRequired).length
+        : 1;
+      if (roomOptions === 0) return 0;
+
+      let options = 0;
+      for (const day of this.schoolDays) {
+        for (const session of sessions) {
+          if (!isTeacherAvailable(unit.teacherId, day, session)) continue;
+          const classAvailability = classAvail.find((item) =>
+            item.class_id === unit.classId && item.day_of_week === day && item.session === session
+          );
+          if (classAvailability && !classAvailability.available) continue;
+          const maxPeriods = session === 'MORNING'
+            ? classMorningLimit(unit.classId, day)
+            : this.afternoonPeriods;
+          options += Math.max(0, maxPeriods - unit.periodsCount + 1);
+        }
+      }
+      return options * Math.min(roomOptions, 3);
+    };
+
     // Helper: Run a single full placement pass
     const runSolverPass = (
       attemptIndex: number,
-      priorityClassIds: Set<string>
+      priorityClassIds: Set<string>,
+      priorityUnitIds: Set<string>
     ) => {
       const passFinalEntries = [...finalEntries];
+      const passPlacementRecords: { unit: LessonUnit; entries: TimetableEntry[] }[] = [];
       const classGrid = new Map<string, string>();
       const teacherGrid = new Map<string, string>();
       const roomGrid = new Map<string, string>();
       const classDaySubjectCount = new Map<string, number>();
       const classAfternoonDays = new Map<string, Set<DayOfWeek>>();
       const teacherActiveDays = new Map<string, Set<DayOfWeek>>();
+      const teacherDayLoad = new Map<string, number>();
+      const teacherWeekLoad = new Map<string, number>();
 
       // Populate matrix from preserved passFinalEntries
       passFinalEntries.forEach((entry) => {
@@ -685,6 +915,9 @@ export class SchedulingEngine {
           const teacherPatKey = `${pat}_${entry.teacher_id}`;
           if (!teacherActiveDays.has(teacherPatKey)) teacherActiveDays.set(teacherPatKey, new Set());
           teacherActiveDays.get(teacherPatKey)!.add(entry.day_of_week);
+          const teacherDayKey = `${pat}_${entry.teacher_id}_${entry.day_of_week}`;
+          teacherDayLoad.set(teacherDayKey, (teacherDayLoad.get(teacherDayKey) || 0) + 1);
+          teacherWeekLoad.set(teacherPatKey, (teacherWeekLoad.get(teacherPatKey) || 0) + 1);
         });
       });
 
@@ -699,9 +932,8 @@ export class SchedulingEngine {
         const classPatKey = `${unit.weekPattern}_${unit.classId}`;
         const afternoonDays = classAfternoonDays.get(classPatKey) || new Set();
 
-        const isUniform4Day = uniformFourPeriodDays.includes(day);
         const maxP = session === 'MORNING'
-          ? (isUniform4Day && enforceUniformFourPeriodDays ? 4 : this.morningPeriods)
+          ? classMorningLimit(unit.classId, day)
           : this.afternoonPeriods;
 
         const existingPeriodsInSession: number[] = [];
@@ -740,26 +972,10 @@ export class SchedulingEngine {
                 cost += 15000000 * (minP - 1);
               }
 
-              if (isUniform4Day && enforceUniformFourPeriodDays) {
-                if (maxOccupiedP === 4 && minP === 1) {
-                  cost -= 100000; // Hoàn hảo: đủ 4 tiết sáng T3 & T5
-                } else if (maxOccupiedP > 4) {
-                  cost += 2000000; // Không được quá 4 tiết sáng T3 & T5
-                }
-              } else {
-                if (day === 'FRI') {
-                  if (maxOccupiedP === 5 && minP === 1) {
-                    cost -= 90000;
-                  }
-                } else if (day === 'MON') {
-                  if (minP === 1 && maxOccupiedP === 5) {
-                    cost -= 90000;
-                  }
-                } else {
-                  if (maxOccupiedP === 5 && minP === 1) {
-                    cost -= 85000;
-                  }
-                }
+              if (maxOccupiedP === maxP && minP === 1) {
+                cost -= 90000;
+              } else if (maxOccupiedP > maxP) {
+                cost += 2000000;
               }
             } else {
               if (minP === 1) {
@@ -891,7 +1107,7 @@ export class SchedulingEngine {
         }
 
         // Đánh giá tiết trống giáo viên (Phạt mềm nhẹ: Giáo viên có thể trống tiết để ưu tiên học sinh trước)
-        const maxSessionPeriods = session === 'MORNING' ? this.morningPeriods : this.afternoonPeriods;
+        const maxSessionPeriods = session === 'MORNING' ? (this.morningPeriodsByDay[day] ?? this.morningPeriods) : this.afternoonPeriods;
         const teacherPeriodsInSession: number[] = [];
         for (let q = 1; q <= maxSessionPeriods; q++) {
           const slotKey = `${unit.weekPattern}_${day}_${session}_${q}`;
@@ -918,14 +1134,23 @@ export class SchedulingEngine {
 
       // Clone units and sort with diverse multi-case heuristics across attempts
       const currentUnits = [...lessonUnitsToSchedule];
-      const attemptStrategy = attemptIndex % 6;
+      const attemptStrategy = attemptIndex % 10;
 
       currentUnits.sort((a, b) => {
         let scoreA = 0;
         let scoreB = 0;
 
+        // Conflict-directed restart: bring the exact units that failed last
+        // time to the front so they reserve scarce slots before flexible units.
+        if (priorityUnitIds.has(a.id)) scoreA += 100000;
+        if (priorityUnitIds.has(b.id)) scoreB += 100000;
         if (priorityBoostClasses.has(a.classId)) scoreA += 1000;
         if (priorityBoostClasses.has(b.classId)) scoreB += 1000;
+
+        const domainA = estimateStaticDomainSize(a);
+        const domainB = estimateStaticDomainSize(b);
+        scoreA += Math.max(0, 80 - domainA) * 20;
+        scoreB += Math.max(0, 80 - domainB) * 20;
 
         const isTinOrGdtcA = isTinSub(a.subjectId) || isGdtcSub(a.subjectId) || pairedSubjectIdSet.has(a.subjectId);
         const isTinOrGdtcB = isTinSub(b.subjectId) || isGdtcSub(b.subjectId) || pairedSubjectIdSet.has(b.subjectId);
@@ -962,10 +1187,32 @@ export class SchedulingEngine {
           const clsB = classMap.get(b.classId);
           if (clsA?.grade === 6 || clsA?.grade === 9) scoreA += 120;
           if (clsB?.grade === 6 || clsB?.grade === 9) scoreB += 120;
-        } else {
-          // Chiến lược 5: Nhiễu ngẫu nhiên khám phá phương án mới
+        } else if (attemptStrategy === 5) {
+          // Strategy 5: random ordering for exploration.
           scoreA += Math.floor(Math.random() * 90);
           scoreB += Math.floor(Math.random() * 90);
+        } else if (attemptStrategy === 6) {
+          // Strategy 6: prioritize teachers whose weekly capacity is already tight.
+          const teacherA = teacherMap.get(a.teacherId);
+          const teacherB = teacherMap.get(b.teacherId);
+          scoreA += teacherA ? Math.round((teacherWeekLoad.get(`${a.weekPattern}_${a.teacherId}`) || 0) * 100 / Math.max(1, teacherA.max_periods_per_week)) : 0;
+          scoreB += teacherB ? Math.round((teacherWeekLoad.get(`${b.weekPattern}_${b.teacherId}`) || 0) * 100 / Math.max(1, teacherB.max_periods_per_week)) : 0;
+        } else if (attemptStrategy === 7) {
+          // Strategy 7: afternoon-only and room-bound lessons first.
+          if (a.allowedSession === 'AFTERNOON') scoreA += 180;
+          if (b.allowedSession === 'AFTERNOON') scoreB += 180;
+          if (a.requiresRoom) scoreA += 100;
+          if (b.requiresRoom) scoreB += 100;
+        } else if (attemptStrategy === 8) {
+          // Strategy 8: alternating-week units first to reserve their narrow domains.
+          if (a.weekPattern !== 'EVERY') scoreA += 220;
+          if (b.weekPattern !== 'EVERY') scoreB += 220;
+          scoreA += Math.floor(Math.random() * 60);
+          scoreB += Math.floor(Math.random() * 60);
+        } else {
+          // Strategy 9: prioritize double/triple blocks with limited placement choices.
+          scoreA += a.periodsCount * 45 + (a.maxPeriodsPerSession < 3 ? 30 : 0);
+          scoreB += b.periodsCount * 45 + (b.maxPeriodsPerSession < 3 ? 30 : 0);
         }
 
         if (scoreA !== scoreB) return scoreB - scoreA;
@@ -1050,14 +1297,19 @@ export class SchedulingEngine {
             if (unit.allowedSession === 'MORNING' && session !== 'MORNING') continue;
             if (unit.allowedSession === 'AFTERNOON' && session !== 'AFTERNOON') continue;
 
+            const classSessionAvailable = classAvail.find(
+              (availability) => availability.class_id === unit.classId &&
+                availability.day_of_week === day && availability.session === session
+            );
+            if (classSessionAvailable && !classSessionAvailable.available) continue;
+
             if (!isTeacherAvailable(unit.teacherId, day, session)) {
               continue;
             }
 
-            const isUniform4Day = uniformFourPeriodDays.includes(day);
             const maxPeriods =
               session === 'MORNING'
-                ? (isUniform4Day && enforceUniformFourPeriodDays ? 4 : this.morningPeriods)
+                ? classMorningLimit(unit.classId, day)
                 : this.afternoonPeriods;
             const periodsNeeded = unit.periodsCount;
 
@@ -1113,6 +1365,27 @@ export class SchedulingEngine {
                 if (conflict) break;
               }
 
+              // Enforce teacher daily and weekly capacities against both the
+              // already-preserved timetable and units placed in this pass.
+              if (!conflict) {
+                for (const pat of patternsToCheck) {
+                  const teacherPatKey = `${pat}_${unit.teacherId}`;
+                  const teacherDayKey = `${pat}_${unit.teacherId}_${day}`;
+                  const teacher = teacherMap.get(unit.teacherId);
+                  const dayLoad = teacherDayLoad.get(teacherDayKey) || 0;
+                  const weekLoad = teacherWeekLoad.get(teacherPatKey) || 0;
+                  if (
+                    teacher && (
+                      dayLoad + periodsNeeded > teacher.max_periods_per_day ||
+                      weekLoad + periodsNeeded > teacher.max_periods_per_week
+                    )
+                  ) {
+                    conflict = true;
+                    break;
+                  }
+                }
+              }
+
               if (conflict) continue;
 
               let assignedRoomId: string | undefined = undefined;
@@ -1145,7 +1418,8 @@ export class SchedulingEngine {
 
               let cost = evaluateSlotScore(unit, day, session, p);
               if (attemptIndex > 0) {
-                cost += (Math.random() * 20 - 10);
+                const exploration = attemptIndex % 10 === 5 ? 800 : attemptIndex % 10 === 9 ? 250 : 40;
+                cost += (Math.random() * exploration * 2 - exploration);
               }
 
               candidatePlacements.push({
@@ -1171,7 +1445,12 @@ export class SchedulingEngine {
         validCandidates.sort((a, b) => a.cost - b.cost);
 
         if (validCandidates.length > 0) {
-          const best = validCandidates[0];
+          const minimumCost = validCandidates[0].cost;
+          // Keep every branch legal, but occasionally explore near-optimal slots
+          // instead of greedily taking the same top choice on every restart.
+          const nearBest = validCandidates.filter((candidate) => candidate.cost <= minimumCost + 2500);
+          const branchWidth = attemptStrategy === 5 ? 5 : attemptStrategy === 9 ? 3 : 1;
+          const best = nearBest[Math.floor(Math.random() * Math.min(branchWidth, nearBest.length))];
           const periodsNeeded = unit.periodsCount;
 
           for (let offset = 0; offset < periodsNeeded; offset++) {
@@ -1199,6 +1478,10 @@ export class SchedulingEngine {
             };
 
             passFinalEntries.push(entry);
+            if (!passPlacementRecords.some((record) => record.unit.id === unit.id)) {
+              passPlacementRecords.push({ unit, entries: [] });
+            }
+            passPlacementRecords.find((record) => record.unit.id === unit.id)!.entries.push(entry);
 
             patternsToCheck.forEach((pat) => {
               const slotKey = `${pat}_${best.day}_${best.session}_${p}`;
@@ -1218,13 +1501,16 @@ export class SchedulingEngine {
               const teacherPatKey = `${pat}_${unit.teacherId}`;
               if (!teacherActiveDays.has(teacherPatKey)) teacherActiveDays.set(teacherPatKey, new Set());
               teacherActiveDays.get(teacherPatKey)!.add(best.day);
+              const teacherDayKey = `${pat}_${unit.teacherId}_${best.day}`;
+              teacherDayLoad.set(teacherDayKey, (teacherDayLoad.get(teacherDayKey) || 0) + 1);
+              teacherWeekLoad.set(teacherPatKey, (teacherWeekLoad.get(teacherPatKey) || 0) + 1);
             });
           }
           placed = true;
         }
 
         if (!placed) {
-          const failureReasons = this.diagnosePlacementFailure(unit, teacherAvail, candidateRooms);
+          const failureReasons = this.diagnosePlacementFailure(unit, teacherAvail, candidateRooms, passFinalEntries);
           passUnassigned.push({ unit, reasons: failureReasons });
         }
       }
@@ -1237,38 +1523,250 @@ export class SchedulingEngine {
         unassignedUnits: passUnassigned,
         conflicts: passConflicts,
         verification,
+        placementRecords: passPlacementRecords,
       };
     };
 
+    let backtrackingDiagnostic = '';
+    // Conflict-directed bounded backtracking. The restart solver gives us a
+    // strong partial schedule; this repair removes a small set of lessons that
+    // compete for the same class/teacher/room, then searches their placements
+    // jointly instead of freezing every earlier greedy choice.
+    const repairWithBacktracking = (seed: ReturnType<typeof runSolverPass>) => {
+      if (seed.verification.passed_all_mandatory_rules) return seed;
+
+      const failedUnits = seed.unassignedUnits.map((item) => item.unit);
+      const relatedTeacherIds = new Set([
+        ...failedUnits.map((unit) => unit.teacherId),
+        ...seed.conflicts.map((conflict) => conflict.teacher_id).filter((id): id is string => Boolean(id)),
+      ]);
+      const relatedClassIds = new Set([
+        ...failedUnits.map((unit) => unit.classId),
+        ...seed.conflicts.map((conflict) => conflict.class_id).filter((id): id is string => Boolean(id)),
+      ]);
+      const movableRecords = seed.placementRecords
+        .filter((record) => relatedTeacherIds.has(record.unit.teacherId) || relatedClassIds.has(record.unit.classId))
+        .sort((a, b) => estimateStaticDomainSize(b.unit) - estimateStaticDomainSize(a.unit))
+        .slice(0, 8);
+      const searchUnits = [...failedUnits, ...movableRecords.map((record) => record.unit)];
+      if (searchUnits.length === 0) {
+        backtrackingDiagnostic = 'Không còn tiết chưa xếp hoặc xung đột slot để quay lui; xem các quy tắc chưa đạt trong báo cáo kiểm định để biết điều kiện cần chỉnh.';
+        return seed;
+      }
+
+      const removedIds = new Set(movableRecords.flatMap((record) => record.entries.map((entry) => entry.id)));
+      const baseEntries = seed.entries.filter((entry) => !removedIds.has(entry.id));
+      const workingEntries = [...baseEntries];
+      const startTime = performance.now();
+      let visitedNodes = 0;
+      let repaired: ReturnType<typeof runSolverPass> | null = null;
+      let repairedQualityScore = Number.NEGATIVE_INFINITY;
+      const maxNodes = 40000;
+      const timeLimitMs = Math.min(10000, Math.max(1000, config.timeout_ms || 10000));
+      const actualPatterns = (pattern: AcademicWeekPattern): AcademicWeekPattern[] =>
+        pattern === 'EVERY' ? ['ODD', 'EVEN'] : [pattern];
+      const overlapsPattern = (entry: TimetableEntry, pattern: AcademicWeekPattern) =>
+        entry.academic_week_pattern === 'EVERY' || entry.academic_week_pattern === pattern;
+      const makeDomain = (unit: LessonUnit): { day: DayOfWeek; session: SessionType; period: number; roomId?: string }[] => {
+        const sessions: SessionType[] = unit.allowedSession === 'MORNING'
+          ? ['MORNING']
+          : unit.allowedSession === 'AFTERNOON'
+            ? ['AFTERNOON']
+            : ['MORNING', 'AFTERNOON'];
+        const candidateRooms = unit.requiresRoom
+          ? rooms.filter((room) => !unit.roomTypeRequired || room.room_type === unit.roomTypeRequired)
+          : [unit.roomId ? roomMap.get(unit.roomId) : undefined];
+        const domains: { day: DayOfWeek; session: SessionType; period: number; roomId?: string }[] = [];
+        for (const day of this.schoolDays) {
+          for (const session of sessions) {
+            if (!isTeacherAvailable(unit.teacherId, day, session)) continue;
+            const unavailable = classAvail.some((availability) =>
+              availability.class_id === unit.classId && availability.day_of_week === day &&
+              availability.session === session && !availability.available
+            );
+            if (unavailable) continue;
+            const maxPeriods = session === 'MORNING'
+              ? classMorningLimit(unit.classId, day)
+              : this.afternoonPeriods;
+            for (let period = 1; period <= maxPeriods - unit.periodsCount + 1; period++) {
+              for (const room of candidateRooms) {
+                if (unit.requiresRoom && !room) continue;
+                const roomId = room?.id;
+                let conflict = false;
+                for (const pattern of actualPatterns(unit.weekPattern)) {
+                  for (let offset = 0; offset < unit.periodsCount; offset++) {
+                    const slot = period + offset;
+                    for (const entry of workingEntries) {
+                      if (entry.day_of_week !== day || entry.session !== session || entry.period !== slot || !overlapsPattern(entry, pattern)) continue;
+                      if (entry.class_id === unit.classId || entry.teacher_id === unit.teacherId) {
+                        conflict = true;
+                        break;
+                      }
+                    }
+                    if (conflict) break;
+                  }
+                  if (conflict) break;
+
+                  const teacherEntries = workingEntries.filter((entry) =>
+                    entry.teacher_id === unit.teacherId && overlapsPattern(entry, pattern)
+                  );
+                  const dayLoad = teacherEntries.filter((entry) => entry.day_of_week === day).length;
+                  if (dayLoad + unit.periodsCount > (teacherMap.get(unit.teacherId)?.max_periods_per_day ?? Infinity)) {
+                    conflict = true;
+                    break;
+                  }
+                  if (teacherEntries.length + unit.periodsCount > (teacherMap.get(unit.teacherId)?.max_periods_per_week ?? Infinity)) {
+                    conflict = true;
+                    break;
+                  }
+
+                  const subjectLoad = workingEntries.filter((entry) =>
+                    entry.class_id === unit.classId && entry.subject_id === unit.subjectId &&
+                    entry.day_of_week === day && entry.session === session && overlapsPattern(entry, pattern)
+                  ).length;
+                  if (subjectLoad + unit.periodsCount > unit.maxPeriodsPerSession) {
+                    conflict = true;
+                    break;
+                  }
+                }
+                if (!conflict) domains.push({ day, session, period, roomId });
+              }
+            }
+          }
+        }
+        return domains;
+      };
+
+      const search = (remaining: LessonUnit[]): boolean => {
+        if (visitedNodes >= maxNodes || performance.now() - startTime >= timeLimitMs) return false;
+        if (remaining.length === 0) {
+          const conflicts = this.detectConflicts(workingEntries);
+          const verification = verifyTimetableQuality(workingEntries, [], conflicts);
+          if (verification.passed_all_mandatory_rules) {
+            const qualityScore = this.calculateMetrics(workingEntries, totalPeriodsRequired, classes, teachers).score;
+            if (qualityScore > repairedQualityScore) {
+              repairedQualityScore = qualityScore;
+              repaired = { entries: [...workingEntries], unassignedUnits: [], conflicts, verification, placementRecords: [] };
+            }
+          }
+          return false;
+        }
+
+        // Dynamic MRV: choose the remaining lesson with the fewest legal slots.
+        let chosenIndex = -1;
+        let chosenDomain: ReturnType<typeof makeDomain> = [];
+        for (let index = 0; index < remaining.length; index++) {
+          const domain = makeDomain(remaining[index]);
+          if (chosenIndex < 0 || domain.length < chosenDomain.length) {
+            chosenIndex = index;
+            chosenDomain = domain;
+          }
+          if (domain.length === 0) return false;
+          if (domain.length === 1) break;
+        }
+
+        const unit = remaining[chosenIndex];
+        const nextRemaining = remaining.filter((_, index) => index !== chosenIndex);
+        for (const candidate of chosenDomain) {
+          visitedNodes++;
+          const added: TimetableEntry[] = [];
+          for (let offset = 0; offset < unit.periodsCount; offset++) {
+            const period = candidate.period + offset;
+            const entry: TimetableEntry = {
+              id: `entry-${unit.assignmentId}-${candidate.day}-${candidate.session}-${period}`,
+              version_id: 'pending-version',
+              academic_week_pattern: unit.weekPattern,
+              class_id: unit.classId,
+              teacher_id: unit.teacherId,
+              subject_id: unit.subjectId,
+              room_id: candidate.roomId,
+              day_of_week: candidate.day,
+              session: candidate.session,
+              period,
+              slot_index: this.getSlotIndex(candidate.day, candidate.session, period),
+              is_double_period_part: unit.periodsCount > 1 ? offset + 1 : 0,
+              locked: false,
+              source: 'AUTO',
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            };
+            workingEntries.push(entry);
+            added.push(entry);
+          }
+          search(nextRemaining);
+          workingEntries.splice(workingEntries.length - added.length, added.length);
+        }
+        return false;
+      };
+
+      search(searchUnits);
+      const searchWasLimited = visitedNodes >= maxNodes || performance.now() - startTime >= timeLimitMs;
+      if (repaired) {
+        backtrackingDiagnostic = searchWasLimited
+          ? `Tìm kiếm quay lui đã khảo sát ${visitedNodes.toLocaleString('vi-VN')} nhánh, tìm được lịch đạt kiểm định và giữ phương án tốt nhất đã thấy. Chưa thể khẳng định đó là tối ưu toàn cục vì đã chạm giới hạn tìm kiếm.`
+          : `Tìm kiếm quay lui đã duyệt hết ${visitedNodes.toLocaleString('vi-VN')} nhánh trong nhóm xung đột, tìm được lịch đạt kiểm định và chọn phương án chất lượng cao nhất trong nhóm đó.`;
+      } else if (searchWasLimited) {
+        backtrackingDiagnostic = `Đã khảo sát ${visitedNodes.toLocaleString('vi-VN')} nhánh quay lui nhưng chạm giới hạn thời gian/nút tìm kiếm; chưa thể kết luận dữ liệu vô nghiệm. Gợi ý: nới buổi được phép dạy, ngày nghỉ hoặc tiết đôi của các mục đang báo thiếu.`;
+      } else {
+        backtrackingDiagnostic = `Đã thử hết ${visitedNodes.toLocaleString('vi-VN')} nhánh trong nhóm tối đa 8 tiết liên quan nhưng chưa tìm thấy cách sửa nhóm này. Đây chưa phải bằng chứng toàn bộ lịch vô nghiệm. Gợi ý: kiểm tra phân công vượt định mức, giáo viên nghỉ và các tiết cố định trong báo cáo bên dưới.`;
+      }
+      return repaired || seed;
+    };
+
     // Step 5: Execute Multi-Attempt Solver Loop (Chạy thử nghiệm sâu đa kịch bản)
-    const MAX_SOLVER_ATTEMPTS = config.max_solver_attempts || (config.deep_search !== false ? 50 : 15);
+    const MAX_SOLVER_ATTEMPTS = Math.max(
+      1,
+      Math.floor(config.max_solver_attempts ?? (config.deep_search !== false ? 160 : 30))
+    );
     let bestPassResult: ReturnType<typeof runSolverPass> | null = null;
     let priorityBoostClasses = new Set<string>();
+    let priorityUnitIds = new Set<string>();
     let attemptsRun = 0;
 
     for (let attempt = 0; attempt < MAX_SOLVER_ATTEMPTS; attempt++) {
       attemptsRun++;
-      const currentPass = runSolverPass(attempt, priorityBoostClasses);
+      const currentPass = runSolverPass(attempt, priorityBoostClasses, priorityUnitIds);
 
-      if (!bestPassResult || currentPass.verification.penaltyScore < bestPassResult.verification.penaltyScore) {
+      const currentMissingPeriods = currentPass.unassignedUnits.reduce((sum, item) => sum + item.unit.periodsCount, 0);
+      const bestMissingPeriods = bestPassResult?.unassignedUnits.reduce((sum, item) => sum + item.unit.periodsCount, 0) ?? Number.POSITIVE_INFINITY;
+      const currentHardIssueCount = currentMissingPeriods + currentPass.conflicts.length;
+      const bestHardIssueCount = bestMissingPeriods + (bestPassResult?.conflicts.length ?? Number.POSITIVE_INFINITY);
+      const currentPassIsValid = currentPass.verification.passed_all_mandatory_rules;
+      const bestPassIsValid = bestPassResult?.verification.passed_all_mandatory_rules ?? false;
+      const currentQualityScore = this.calculateMetrics(currentPass.entries, totalPeriodsRequired, classes, teachers).score;
+      const bestQualityScore = bestPassResult
+        ? this.calculateMetrics(bestPassResult.entries, totalPeriodsRequired, classes, teachers).score
+        : Number.NEGATIVE_INFINITY;
+      if (
+        !bestPassResult ||
+        (currentPassIsValid && !bestPassIsValid) ||
+        (currentPassIsValid === bestPassIsValid && currentPassIsValid &&
+          (currentPass.verification.penaltyScore < bestPassResult.verification.penaltyScore ||
+            (currentPass.verification.penaltyScore === bestPassResult.verification.penaltyScore && currentQualityScore > bestQualityScore))) ||
+        (!currentPassIsValid && !bestPassIsValid && (
+          currentHardIssueCount < bestHardIssueCount ||
+          (currentHardIssueCount === bestHardIssueCount && (
+            currentPass.verification.penaltyScore < bestPassResult.verification.penaltyScore ||
+            (currentPass.verification.penaltyScore === bestPassResult.verification.penaltyScore && currentQualityScore > bestQualityScore)
+          ))
+        ))
+      ) {
         bestPassResult = currentPass;
-      }
-
-      // If all mandatory rules are 100% passed without any violation, stop immediately!
-      if (currentPass.verification.passed_all_mandatory_rules) {
-        bestPassResult = currentPass;
-        break;
       }
 
       // Extract failing classes to boost priority in subsequent attempts
       priorityBoostClasses = new Set<string>();
+      priorityUnitIds = new Set<string>();
       currentPass.unassignedUnits.forEach((u) => priorityBoostClasses.add(u.unit.classId));
+      currentPass.unassignedUnits.forEach((u) => priorityUnitIds.add(u.unit.id));
       currentPass.conflicts.forEach((c) => {
         if (c.class_id) priorityBoostClasses.add(c.class_id);
       });
     }
 
-    const winningResult = bestPassResult || runSolverPass(0, new Set());
+    const bestHeuristicResult = bestPassResult || runSolverPass(0, new Set(), new Set());
+    const winningResult = repairWithBacktracking(bestHeuristicResult);
+    if (winningResult !== bestHeuristicResult) attemptsRun++;
     const finalEntriesResult = winningResult.entries;
     const unassignedUnitsResult = winningResult.unassignedUnits;
     const conflictsResult = winningResult.conflicts;
@@ -1314,21 +1812,22 @@ export class SchedulingEngine {
       description: `Tự động xếp (${attemptsRun} lượt tự kiểm tra) - Tỷ lệ xếp: ${metrics.completion_percentage}%`,
       score: metrics.score,
       metrics,
-      is_active: true,
+      is_active: verificationResult.passed_all_mandatory_rules,
       created_by: 'Hệ thống AI',
       created_at: new Date().toISOString(),
     };
 
-    // Update version_id on all entries
+    // Every entry in the candidate belongs to its new version, including
+    // locked and out-of-scope entries retained during partial rescheduling.
     finalEntriesResult.forEach((e) => {
-      if (e.version_id === 'pending-version') e.version_id = versionId;
+      e.version_id = versionId;
     });
 
     // Save to store
-    this.storage.saveTimetableVersion(versionRecord, finalEntriesResult);
+    this.storage.saveTimetableVersion(versionRecord, finalEntriesResult, verificationResult.passed_all_mandatory_rules);
 
     return {
-      success: unassignedUnitsResult.length === 0 && conflictsResult.length === 0,
+      success: verificationResult.passed_all_mandatory_rules,
       version_id: versionId,
       scheduled_count: finalEntriesResult.length,
       unscheduled_count: unassignedUnitsResult.reduce((acc, u) => acc + u.unit.periodsCount, 0),
@@ -1340,44 +1839,129 @@ export class SchedulingEngine {
       execution_time_ms: executionTime,
       attempts_count: attemptsRun,
       verification_status: verificationResult,
+      solver_diagnostics: backtrackingDiagnostic ? [backtrackingDiagnostic] : [],
     };
   }
 
   private diagnosePlacementFailure(
     unit: LessonUnit,
     teacherAvail: TeacherAvailability[],
-    candidateRooms: (Room | undefined)[]
+    candidateRooms: (Room | undefined)[],
+    scheduledEntries: TimetableEntry[] = []
   ): string[] {
     const reasons: string[] = [];
+    const db = this.storage.getDB();
+    const teacher = db.teachers.find((item) => item.id === unit.teacherId);
+    const teacherAssignments = db.teachingAssignments.filter((assignment) =>
+      assignment.active && assignment.teacher_id === unit.teacherId
+    );
+    const requiredCycleLoads: Record<'ODD' | 'EVEN', number> = { ODD: 0, EVEN: 0 };
+    teacherAssignments.forEach((assignment) => {
+      const requirement = db.teachingRequirements.find((item) => item.assignment_id === assignment.id);
+      const cls = db.classes.find((item) => item.id === assignment.class_id);
+      const subject = db.subjects.find((item) => item.id === assignment.subject_id);
+      const periods = requirement?.periods_per_cycle ?? assignment.periods_per_week;
+      let pattern = requirement?.week_pattern ?? 'EVERY_WEEK';
+      if (pattern === 'EVERY_WEEK' && (subject?.subject_code?.toUpperCase() === 'TIN' || subject?.subject_name.toLowerCase().includes('tin'))) {
+        pattern = cls?.grade === 6 || cls?.grade === 9 ? 'ODD_WEEK' : 'EVEN_WEEK';
+      }
+      if (pattern !== 'EVEN_WEEK') requiredCycleLoads.ODD += periods;
+      if (pattern !== 'ODD_WEEK') requiredCycleLoads.EVEN += periods;
+    });
+    const requiredWeeklyLoad = Math.max(requiredCycleLoads.ODD, requiredCycleLoads.EVEN);
+    if (teacher && requiredWeeklyLoad > teacher.max_periods_per_week) {
+      reasons.push(`Tải theo chu kỳ là tuần lẻ ${requiredCycleLoads.ODD} tiết, tuần chẵn ${requiredCycleLoads.EVEN} tiết; giới hạn của ${unit.teacherName} là ${teacher.max_periods_per_week} tiết/tuần. Gợi ý: rà chu kỳ phân công hoặc xác nhận lại định mức.`);
+    }
+
     const teacherOffCount = teacherAvail.filter(
       (ta) => ta.teacher_id === unit.teacherId && ta.availability === 'UNAVAILABLE'
     ).length;
 
     if (teacherOffCount >= 2) {
-      reasons.push(`Giáo viên ${unit.teacherName} có nhiều buổi bận/nghỉ (${teacherOffCount} buổi).`);
+      reasons.push(`Giáo viên ${unit.teacherName} đang khai báo nghỉ/bận ${teacherOffCount} buổi. Gợi ý: kiểm tra lại ngày nghỉ hoặc phân công môn này cho giáo viên còn thời gian trống.`);
     }
 
     if (unit.requiresRoom) {
-      reasons.push(
-        `Phòng chuyên dụng "${unit.roomTypeRequired}" bị trùng lịch với các lớp khác tại những slot còn trống.`
-      );
+      reasons.push(`Môn cần phòng loại "${unit.roomTypeRequired}" nhưng các phòng phù hợp đã hết chỗ ở các tiết còn lại. Gợi ý: mở thêm phòng cùng loại hoặc nới buổi được phép học.`);
     }
 
     if (unit.allowedSession === 'AFTERNOON') {
       reasons.push(
-        `Môn chỉ được xếp Buổi chiều, nhưng các buổi chiều lớp có thể học đã hết tiết trống.`
+        `Môn chỉ được xếp Buổi chiều nhưng buổi chiều của lớp/giáo viên đã kín. Gợi ý: đổi cấu hình môn hoặc phân công để cho phép cả Sáng và Chiều.`
       );
     }
 
     if (unit.periodsCount === 2) {
       reasons.push(
-        `Yêu cầu 2 tiết liền nhau (tiết đôi) nhưng không còn 2 slot liên tiếp trống cho cả Lớp và Giáo viên.`
+        `Yêu cầu 2 tiết liền nhau nhưng không còn cặp tiết trống liên tiếp cho cả lớp và giáo viên. Gợi ý: cho phép tách tiết đôi hoặc nới thời gian/buổi học.`
       );
     }
 
+    const cls = db.classes.find((item) => item.id === unit.classId);
+    const collisionExamples = new Set<string>();
+    const sessions: SessionType[] = unit.allowedSession === 'MORNING'
+      ? ['MORNING']
+      : unit.allowedSession === 'AFTERNOON'
+        ? ['AFTERNOON']
+        : ['MORNING', 'AFTERNOON'];
+    for (const day of this.schoolDays) {
+      for (const session of sessions) {
+        const maxPeriods = session === 'MORNING'
+          ? this.requiredMorningPeriods(day, cls?.grade)
+          : this.afternoonPeriods;
+        for (let startPeriod = 1; startPeriod <= maxPeriods - unit.periodsCount + 1; startPeriod++) {
+          for (let offset = 0; offset < unit.periodsCount; offset++) {
+            const period = startPeriod + offset;
+            const blockers = scheduledEntries.filter((entry) =>
+              entry.day_of_week === day && entry.session === session && entry.period === period &&
+              (entry.academic_week_pattern === 'EVERY' || unit.weekPattern === 'EVERY' || entry.academic_week_pattern === unit.weekPattern) &&
+              (entry.class_id === unit.classId || entry.teacher_id === unit.teacherId)
+            );
+            blockers.forEach((entry) => {
+              const otherClass = db.classes.find((item) => item.id === entry.class_id)?.class_code || 'lớp khác';
+              const otherSubject = db.subjects.find((item) => item.id === entry.subject_id)?.subject_name || 'môn khác';
+              const time = `${this.getDayName(day)} ${session === 'MORNING' ? 'sáng' : 'chiều'} tiết ${period}`;
+              if (entry.teacher_id === unit.teacherId && entry.class_id !== unit.classId) {
+                collisionExamples.add(`${time}: ${unit.teacherName} đang dạy ${otherClass} môn ${otherSubject}`);
+              } else if (entry.class_id === unit.classId) {
+                collisionExamples.add(`${time}: lớp ${unit.className} đang học ${otherSubject} với ${entry.teacher_id === unit.teacherId ? unit.teacherName : (db.teachers.find((item) => item.id === entry.teacher_id)?.full_name || 'giáo viên khác')}`);
+              }
+            });
+          }
+          if (collisionExamples.size >= 4) break;
+        }
+        if (collisionExamples.size >= 4) break;
+      }
+      if (collisionExamples.size >= 4) break;
+    }
+    if (collisionExamples.size > 0) {
+      reasons.push(`Một số khung giờ bị chặn cụ thể: ${Array.from(collisionExamples).slice(0, 4).join('; ')}.`);
+    }
+
     if (reasons.length === 0) {
+      const relatedEntries = scheduledEntries
+        .filter((entry) =>
+          (entry.class_id === unit.classId || entry.teacher_id === unit.teacherId) &&
+          (entry.academic_week_pattern === 'EVERY' || unit.weekPattern === 'EVERY' || entry.academic_week_pattern === unit.weekPattern)
+        )
+        .sort((a, b) => DAYS_OF_WEEK.indexOf(a.day_of_week) - DAYS_OF_WEEK.indexOf(b.day_of_week) ||
+          a.session.localeCompare(b.session) || a.period - b.period)
+        .slice(0, 6)
+        .map((entry) => {
+          const otherClass = db.classes.find((item) => item.id === entry.class_id)?.class_code || 'lớp khác';
+          const otherSubject = db.subjects.find((item) => item.id === entry.subject_id)?.subject_name || 'môn khác';
+          const otherTeacher = db.teachers.find((item) => item.id === entry.teacher_id)?.full_name || 'giáo viên khác';
+          const time = `${this.getDayName(entry.day_of_week)} ${entry.session === 'MORNING' ? 'sáng' : 'chiều'} tiết ${entry.period}`;
+          return entry.teacher_id === unit.teacherId && entry.class_id !== unit.classId
+            ? `${time}: ${unit.teacherName} dạy ${otherClass} môn ${otherSubject}`
+            : `${time}: lớp ${unit.className} học ${otherSubject} với ${otherTeacher}`;
+        });
+      const patternLabel = unit.weekPattern === 'ODD' ? 'tuần lẻ' : unit.weekPattern === 'EVEN' ? 'tuần chẵn' : 'mọi tuần';
+      const context = relatedEntries.length
+        ? ` Lịch ${patternLabel} liên quan hiện có: ${relatedEntries.join('; ')}.`
+        : '';
       reasons.push(
-        `Xung đột lịch học của Lớp ${unit.className} hoặc lịch giảng dạy của Giáo viên ${unit.teacherName} với các môn khác.`
+        `Bộ xếp không tìm được vị trí phù hợp cho ${unit.periodsCount} tiết; nguyên nhân có thể là tổ hợp lịch lớp, lịch giáo viên, tiết cố định hoặc giới hạn buổi/tiết đôi.${context} Hãy thử “Đổi GV Rảnh” hoặc “Chuyển Tiết”, rồi chạy xếp lại để xác nhận.`
       );
     }
 
@@ -1400,6 +1984,7 @@ export class SchedulingEngine {
     const teachers = db.teachers;
     const classes = db.classes;
     const teacherAvail = db.teacherAvailability;
+    const classAvail = db.classAvailability || [];
 
     const sub = subjects.find((s) => s.id === entry.subject_id);
     const tch = teachers.find((t) => t.id === entry.teacher_id);
@@ -1408,7 +1993,7 @@ export class SchedulingEngine {
     const conflicts: ConflictDetail[] = [];
 
     // 1. Check Max period boundary
-    const maxPeriod = targetSession === 'MORNING' ? this.morningPeriods : this.afternoonPeriods;
+    const maxPeriod = targetSession === 'MORNING' ? (this.morningPeriodsByDay[targetDay] ?? this.morningPeriods) : this.afternoonPeriods;
     if (targetPeriod < 1 || targetPeriod > maxPeriod) {
       return {
         valid: false,
@@ -1419,14 +2004,21 @@ export class SchedulingEngine {
 
     // 2. Check Allowed Session for Subject
     if (sub) {
-      if (sub.allowed_session === 'MORNING' && targetSession !== 'MORNING') {
+      if (isAfternoonOnlySubject(sub) && targetSession !== 'AFTERNOON') {
+        return {
+          valid: false,
+          message: `Môn ${sub.subject_name} chỉ được xếp vào buổi Chiều theo quy định.`,
+          conflicts: [],
+        };
+      }
+      if (!isAfternoonOnlySubject(sub) && sub.allowed_session === 'MORNING' && targetSession !== 'MORNING') {
         return {
           valid: false,
           message: `Môn ${sub.subject_name} chỉ được phép học vào buổi Sáng theo quy định.`,
           conflicts: [],
         };
       }
-      if (sub.allowed_session === 'AFTERNOON' && targetSession !== 'AFTERNOON') {
+      if (!isAfternoonOnlySubject(sub) && sub.allowed_session === 'AFTERNOON' && targetSession !== 'AFTERNOON') {
         return {
           valid: false,
           message: `Môn ${sub.subject_name} chỉ được phép học vào buổi Chiều theo quy định.`,
@@ -1451,9 +2043,56 @@ export class SchedulingEngine {
       };
     }
 
+    if (!this.morningPeriodsByDay[targetDay] && targetSession === 'MORNING' && (targetDay === 'WED' || targetDay === 'FRI') && cls?.grade !== 8 && targetPeriod > 4) {
+      return {
+        valid: false,
+        message: `Lớp khối ${cls?.grade} chỉ học 4 tiết sáng vào thứ ${targetDay === 'WED' ? 'Tư' : 'Sáu'}.`,
+        conflicts: [],
+      };
+    }
+
+    const classSessionAvailability = classAvail.find(
+      (availability) => availability.class_id === entry.class_id &&
+        availability.day_of_week === targetDay && availability.session === targetSession
+    );
+    if (classSessionAvailability && !classSessionAvailability.available) {
+      return {
+        valid: false,
+        message: `Lớp ${cls?.class_code || ''} không học vào buổi này.`,
+        conflicts: [],
+      };
+    }
+
     // 4. Check Patterns
     const patternsToCheck: AcademicWeekPattern[] =
       targetWeekPattern === 'EVERY' ? ['EVERY', 'ODD', 'EVEN'] : [targetWeekPattern, 'EVERY'];
+
+    if (tch) {
+      const overlapsTargetWeek = (candidate: TimetableEntry) =>
+        patternsToCheck.includes(candidate.academic_week_pattern);
+      const teacherDayLoad = entries.filter(
+        (candidate) => candidate.teacher_id === entry.teacher_id &&
+          candidate.day_of_week === targetDay && overlapsTargetWeek(candidate)
+      ).length;
+      if (teacherDayLoad + 1 > tch.max_periods_per_day) {
+        return {
+          valid: false,
+          message: `Giáo viên ${tch.full_name} sẽ vượt định mức ${tch.max_periods_per_day} tiết/ngày.`,
+          conflicts: [],
+        };
+      }
+
+      const teacherWeekLoad = entries.filter(
+        (candidate) => candidate.teacher_id === entry.teacher_id && overlapsTargetWeek(candidate)
+      ).length;
+      if (teacherWeekLoad + 1 > tch.max_periods_per_week) {
+        return {
+          valid: false,
+          message: `Giáo viên ${tch.full_name} sẽ vượt định mức ${tch.max_periods_per_week} tiết/tuần.`,
+          conflicts: [],
+        };
+      }
+    }
 
     // 5. Check Class Conflict
     const classClash = entries.find(
@@ -1485,12 +2124,6 @@ export class SchedulingEngine {
     }
 
     // 6. Check Teacher Conflict
-    const isTinA =
-      entry.subject_id === 'sub-tin' ||
-      subjects.find((s) => s.id === entry.subject_id)?.subject_code?.toUpperCase() === 'TIN' ||
-      subjects.find((s) => s.id === entry.subject_id)?.subject_name?.toLowerCase().includes('tin') ||
-      subjects.find((s) => s.id === entry.subject_id)?.default_periods_per_week === 1;
-
     const teacherClash = entries.find((e) => {
       if (
         e.teacher_id !== entry.teacher_id ||
@@ -1499,18 +2132,6 @@ export class SchedulingEngine {
         e.period !== targetPeriod ||
         e.id === entry.id
       ) {
-        return false;
-      }
-
-      // Check if this is biweekly alternating (Tuần chẵn / Tuần lẻ) for Tin học or 1-period subjects
-      const isTinB =
-        e.subject_id === 'sub-tin' ||
-        subjects.find((s) => s.id === e.subject_id)?.subject_code?.toUpperCase() === 'TIN' ||
-        subjects.find((s) => s.id === e.subject_id)?.subject_name?.toLowerCase().includes('tin') ||
-        subjects.find((s) => s.id === e.subject_id)?.default_periods_per_week === 1;
-
-      if (e.class_id !== entry.class_id && isTinA && isTinB) {
-        // Biweekly alternating for Tin học / 1-period subjects is valid and allowed
         return false;
       }
 
@@ -1543,40 +2164,6 @@ export class SchedulingEngine {
       };
     }
 
-    // 7. Check Room Conflict (Bỏ qua phòng máy PM_TIN, sân bãi SAN_GDTC và hội trường theo thực tế trường học)
-    if (entry.room_id) {
-      const room = db.rooms.find((r) => r.id === entry.room_id);
-      if (room?.room_type !== 'SAN_GDTC' && room?.room_type !== 'HOITRUONG' && room?.room_type !== 'PM_TIN') {
-        const roomClash = entries.find(
-          (e) =>
-            e.room_id === entry.room_id &&
-            e.day_of_week === targetDay &&
-            e.session === targetSession &&
-            e.period === targetPeriod &&
-            patternsToCheck.includes(e.academic_week_pattern)
-        );
-        if (roomClash) {
-          const clashCls = classes.find((c) => c.id === roomClash.class_id);
-          return {
-            valid: false,
-            message: `Phòng ${room?.room_name || room?.room_code} đang được lớp ${clashCls?.class_code} sử dụng!`,
-            conflicts: [
-              {
-                id: `clash-room-${roomClash.id}`,
-                type: 'HARD',
-                code: 'ROOM_CLASH',
-                message: `Trùng phòng học với lớp ${clashCls?.class_code}`,
-                day: targetDay,
-                session: targetSession,
-                period: targetPeriod,
-                room_id: entry.room_id,
-              },
-            ],
-          };
-        }
-      }
-    }
-
     // 8. Check Max Periods per Subject in this Session (Max 2)
     const existingSameSubCount = entries.filter(
       (e) =>
@@ -1587,7 +2174,16 @@ export class SchedulingEngine {
         patternsToCheck.includes(e.academic_week_pattern)
     ).length;
 
-    const maxSubLimit = sub?.max_periods_per_session || 2;
+    const subjectCode = sub?.subject_code?.toUpperCase() || '';
+    const subjectName = sub?.subject_name?.toLowerCase() || '';
+    const specialSessionLimit =
+      subjectCode.includes('TIN') || subjectName.includes('tin học') ||
+      subjectCode.includes('GDTC') || subjectName.includes('thể dục') || subjectName.includes('thể chất')
+        ? 2
+        : subjectCode === 'HDTN' || subjectName.includes('trải nghiệm')
+          ? 3
+          : 0;
+    const maxSubLimit = Math.max(sub?.max_periods_per_session || 2, specialSessionLimit);
     if (existingSameSubCount >= maxSubLimit) {
       return {
         valid: false,
@@ -1616,7 +2212,8 @@ export class SchedulingEngine {
       conflicts.push({ ...c, id: uniqueId });
     };
 
-    // Deduplicate entries by unique entry ID
+    // Duplicate IDs are malformed schedule rows; report them instead of silently
+    // discarding a row and allowing the candidate to appear conflict-free.
     const seenEntryIds = new Set<string>();
     const entries: TimetableEntry[] = [];
     for (const e of rawEntries) {
@@ -1624,6 +2221,18 @@ export class SchedulingEngine {
       if (!seenEntryIds.has(e.id)) {
         seenEntryIds.add(e.id);
         entries.push(e);
+      } else {
+        addConflict({
+          id: `conf-duplicate-entry-id-${e.id}`,
+          type: 'HARD',
+          code: 'DUPLICATE_ENTRY_ID',
+          message: `Bản ghi thời khóa biểu bị trùng mã tiết (${e.id}).`,
+          day: e.day_of_week,
+          session: e.session,
+          period: e.period,
+          class_id: e.class_id,
+          teacher_id: e.teacher_id,
+        });
       }
     }
 
@@ -1633,6 +2242,13 @@ export class SchedulingEngine {
     const rooms = db.rooms;
     const subjects = db.subjects;
     const teacherAvail = db.teacherAvailability;
+    const classAvail = db.classAvailability || [];
+
+    const teacherDayLoads = new Map<string, { count: number; entry: TimetableEntry }>();
+    const teacherWeekLoads = new Map<string, { count: number; entry: TimetableEntry }>();
+    const subjectSessionLoads = new Map<string, { count: number; entry: TimetableEntry }>();
+    const patternsForEntry = (pattern: AcademicWeekPattern): AcademicWeekPattern[] =>
+      pattern === 'EVERY' ? ['EVERY', 'ODD', 'EVEN'] : [pattern];
 
     // Check overlaps
     for (let i = 0; i < entries.length; i++) {
@@ -1641,9 +2257,60 @@ export class SchedulingEngine {
       const cls = classes.find((c) => c.id === a.class_id);
       const sub = subjects.find((s) => s.id === a.subject_id);
 
+      const maxPeriods = a.session === 'MORNING' ? (this.morningPeriodsByDay[a.day_of_week] ?? this.morningPeriods) : this.afternoonPeriods;
+      if (a.period < 1 || a.period > maxPeriods) {
+        addConflict({
+          id: `conf-period-boundary-${a.id}`,
+          type: 'HARD',
+          code: 'PERIOD_OUT_OF_RANGE',
+          message: `Tiết ${a.period} vượt phạm vi buổi ${a.session === 'MORNING' ? 'Sáng' : 'Chiều'}.`,
+          day: a.day_of_week,
+          session: a.session,
+          period: a.period,
+          class_id: a.class_id,
+        });
+      }
+      const classGrade = classes.find((cls) => cls.id === a.class_id)?.grade;
+      if (a.session === 'MORNING' && (a.day_of_week === 'WED' || a.day_of_week === 'FRI') && classGrade !== 8 && a.period > 4) {
+        addConflict({
+          id: `conf-uniform-four-period-${a.id}`,
+          type: 'HARD',
+          code: 'CLASS_DAILY_PERIOD_COUNT',
+          message: `Lớp khối ${classGrade} không được xếp Tiết 5 sáng vào thứ ${a.day_of_week === 'WED' ? 'Tư' : 'Sáu'}.`,
+          day: a.day_of_week,
+          session: a.session,
+          period: a.period,
+          class_id: a.class_id,
+        });
+      }
+
+      for (const pattern of patternsForEntry(a.academic_week_pattern)) {
+        const teacherDayKey = `${pattern}_${a.teacher_id}_${a.day_of_week}`;
+        const teacherWeekKey = `${pattern}_${a.teacher_id}`;
+        const subjectSessionKey = `${pattern}_${a.class_id}_${a.day_of_week}_${a.session}_${a.subject_id}`;
+        const dayLoad = teacherDayLoads.get(teacherDayKey);
+        const weekLoad = teacherWeekLoads.get(teacherWeekKey);
+        const subjectLoad = subjectSessionLoads.get(subjectSessionKey);
+        teacherDayLoads.set(teacherDayKey, { count: (dayLoad?.count || 0) + 1, entry: a });
+        teacherWeekLoads.set(teacherWeekKey, { count: (weekLoad?.count || 0) + 1, entry: a });
+        subjectSessionLoads.set(subjectSessionKey, { count: (subjectLoad?.count || 0) + 1, entry: a });
+      }
+
       // Subject session violation check
       if (sub) {
-        if (sub.allowed_session === 'MORNING' && a.session !== 'MORNING') {
+        if (isAfternoonOnlySubject(sub) && a.session !== 'AFTERNOON') {
+          addConflict({
+            id: `conf-sub-session-${a.id}`,
+            type: 'HARD',
+            code: 'SUBJECT_SESSION_VIOLATION',
+            message: `Môn ${sub.subject_name} chỉ được xếp buổi Chiều (Lớp ${cls?.class_code || ''}, ${this.getDayName(a.day_of_week)} Tiết ${a.period}).`,
+            day: a.day_of_week,
+            session: a.session,
+            period: a.period,
+            subject_id: a.subject_id,
+            class_id: a.class_id,
+          });
+        } else if (!isAfternoonOnlySubject(sub) && sub.allowed_session === 'MORNING' && a.session !== 'MORNING') {
           addConflict({
             id: `conf-sub-session-${a.id}`,
             type: 'HARD',
@@ -1656,7 +2323,7 @@ export class SchedulingEngine {
             class_id: a.class_id,
           });
         }
-        if (sub.allowed_session === 'AFTERNOON' && a.session !== 'AFTERNOON') {
+        if (!isAfternoonOnlySubject(sub) && sub.allowed_session === 'AFTERNOON' && a.session !== 'AFTERNOON') {
           addConflict({
             id: `conf-sub-session-${a.id}`,
             type: 'HARD',
@@ -1693,6 +2360,24 @@ export class SchedulingEngine {
         });
       }
 
+      const classUnavailable = classAvail.some(
+        (availability) => availability.class_id === a.class_id &&
+          availability.day_of_week === a.day_of_week &&
+          availability.session === a.session && !availability.available
+      );
+      if (classUnavailable) {
+        addConflict({
+          id: `conf-class-unavailable-${a.id}`,
+          type: 'HARD',
+          code: 'CLASS_UNAVAILABLE',
+          message: `Lớp ${cls?.class_code || ''} bị xếp vào buổi không học (${this.getDayName(a.day_of_week)} ${a.session === 'MORNING' ? 'Sáng' : 'Chiều'}).`,
+          day: a.day_of_week,
+          session: a.session,
+          period: a.period,
+          class_id: a.class_id,
+        });
+      }
+
       for (let j = i + 1; j < entries.length; j++) {
         const b = entries[j];
         if (a.id === b.id) continue;
@@ -1703,28 +2388,7 @@ export class SchedulingEngine {
           a.session === b.session &&
           a.period === b.period
         ) {
-          // Check if subjects are Tin học or 1-period biweekly subjects (dạy luân phiên tuần chẵn/lẻ)
-          const isTinOrOnePeriodA =
-            a.subject_id === 'sub-tin' ||
-            subjects.find((s) => s.id === a.subject_id)?.subject_code?.toUpperCase() === 'TIN' ||
-            subjects.find((s) => s.id === a.subject_id)?.subject_name?.toLowerCase().includes('tin') ||
-            subjects.find((s) => s.id === a.subject_id)?.default_periods_per_week === 1;
-
-          const isTinOrOnePeriodB =
-            b.subject_id === 'sub-tin' ||
-            subjects.find((s) => s.id === b.subject_id)?.subject_code?.toUpperCase() === 'TIN' ||
-            subjects.find((s) => s.id === b.subject_id)?.subject_name?.toLowerCase().includes('tin') ||
-            subjects.find((s) => s.id === b.subject_id)?.default_periods_per_week === 1;
-
-          // If different classes and both are 1-period / Tin học subjects, they alternate biweekly (Tuần chẵn / Tuần lẻ)
-          const isBiweeklyAlternating =
-            a.class_id !== b.class_id &&
-            ((a.academic_week_pattern === 'EVEN' && b.academic_week_pattern === 'ODD') ||
-              (a.academic_week_pattern === 'ODD' && b.academic_week_pattern === 'EVEN') ||
-              (isTinOrOnePeriodA && isTinOrOnePeriodB));
-
           const patternsOverlap =
-            !isBiweeklyAlternating &&
             (a.academic_week_pattern === 'EVERY' ||
               b.academic_week_pattern === 'EVERY' ||
               a.academic_week_pattern === b.academic_week_pattern);
@@ -1766,49 +2430,103 @@ export class SchedulingEngine {
               });
             }
 
-            // Room clash (SAN_GDTC, HOITRUONG, PM_TIN không chặn trùng theo thực tế nhà trường)
-            if (a.room_id && b.room_id && a.room_id === b.room_id) {
-              const rm = rooms.find((r) => r.id === a.room_id);
-              if (
-                rm?.room_type !== 'SAN_GDTC' &&
-                rm?.room_type !== 'HOITRUONG' &&
-                rm?.room_type !== 'PM_TIN'
-              ) {
-                const clsB = classes.find((c) => c.id === b.class_id);
-                addConflict({
-                  id: `conf-room-${a.id}-${b.id}`,
-                  type: 'HARD',
-                  code: 'ROOM_CLASH',
-                  message: `Trùng phòng ${rm?.room_name || rm?.room_code}: Lớp ${cls?.class_code} và ${clsB?.class_code} cùng sử dụng`,
-                  day: a.day_of_week,
-                  session: a.session,
-                  period: a.period,
-                  room_id: a.room_id,
-                });
-              }
-            }
           }
         }
       }
     }
 
-    // Check Class Window Gaps & Morning Period 1 Start & Friday SHL Rules
+    for (const [key, load] of subjectSessionLoads) {
+      const subject = subjects.find((s) => s.id === load.entry.subject_id);
+      const subjectCode = subject?.subject_code?.toUpperCase() || '';
+      const subjectName = subject?.subject_name?.toLowerCase() || '';
+      const specialSessionLimit =
+        subjectCode.includes('TIN') || subjectName.includes('tin học') ||
+        subjectCode.includes('GDTC') || subjectName.includes('thể dục') || subjectName.includes('thể chất')
+          ? 2
+          : subjectCode === 'HDTN' || subjectName.includes('trải nghiệm')
+            ? 3
+            : 0;
+      const limit = Math.max(subject?.max_periods_per_session || 2, specialSessionLimit);
+      if (load.count > limit) {
+        addConflict({
+          id: `conf-subject-session-limit-${key}`,
+          type: 'HARD',
+          code: 'SUBJECT_SESSION_LIMIT',
+          message: `Môn ${subject?.subject_name || ''} vượt số tiết tối đa trong buổi (${load.count}/${limit}).`,
+          day: load.entry.day_of_week,
+          session: load.entry.session,
+          period: load.entry.period,
+          class_id: load.entry.class_id,
+          subject_id: load.entry.subject_id,
+        });
+      }
+    }
+
+    for (const [key, load] of teacherDayLoads) {
+      const teacher = teachers.find((t) => t.id === load.entry.teacher_id);
+      if (teacher && load.count > teacher.max_periods_per_day) {
+        addConflict({
+          id: `conf-teacher-day-capacity-${key}`,
+          type: 'HARD',
+          code: 'TEACHER_DAY_CAPACITY',
+          message: `Giáo viên ${teacher.full_name} vượt định mức tiết/ngày (${load.count}/${teacher.max_periods_per_day}).`,
+          day: load.entry.day_of_week,
+          session: load.entry.session,
+          period: load.entry.period,
+          teacher_id: teacher.id,
+        });
+      }
+    }
+
+    for (const [key, load] of teacherWeekLoads) {
+      const teacher = teachers.find((t) => t.id === load.entry.teacher_id);
+      if (teacher && load.count > teacher.max_periods_per_week) {
+        addConflict({
+          id: `conf-teacher-week-capacity-${key}`,
+          type: 'HARD',
+          code: 'TEACHER_WEEK_CAPACITY',
+          message: `Giáo viên ${teacher.full_name} vượt định mức tiết/tuần (${load.count}/${teacher.max_periods_per_week}).`,
+          day: load.entry.day_of_week,
+          session: load.entry.session,
+          period: load.entry.period,
+          teacher_id: teacher.id,
+        });
+      }
+    }
+
+    // Check class windows and the required morning load for each grade.
     classes.forEach((cls) => {
       this.schoolDays.forEach((day) => {
         (['MORNING', 'AFTERNOON'] as const).forEach((session) => {
-          const classPeriodsInSession = entries
-            .filter((e) => e.class_id === cls.id && e.day_of_week === day && e.session === session)
-            .map((e) => e.period)
-            .sort((a, b) => a - b);
+          const classEntriesInSession = entries
+            .filter((e) => e.class_id === cls.id && e.day_of_week === day && e.session === session);
+          const instructionalPeriods = classEntriesInSession.map((e) => e.period).sort((a, b) => a - b);
 
-          if (classPeriodsInSession.length > 0) {
+          if (session === 'MORNING') {
+            const required = this.requiredMorningPeriods(day, cls.grade);
+            const morningPeriods = new Set(classEntriesInSession.map((entry) => entry.period));
+            if (morningPeriods.size !== required || Array.from({ length: required }, (_, index) => index + 1).some((period) => !morningPeriods.has(period))) {
+              addConflict({
+                id: `conf-cls-daily-period-count-${cls.id}-${day}`,
+                type: 'HARD',
+                code: 'CLASS_DAILY_PERIOD_COUNT',
+                message: `Lớp ${cls.class_code} cần đủ ${required} tiết buổi sáng vào ${this.getDayName(day)}, hiện có ${morningPeriods.size}.`,
+                day,
+                session,
+                period: 1,
+                class_id: cls.id,
+              });
+            }
+          }
+
+          if (classEntriesInSession.length > 0) {
             // Rule: In morning, students must start at Period 1
-            if (session === 'MORNING' && classPeriodsInSession[0] > 1) {
+            if (session === 'MORNING' && instructionalPeriods.length > 0 && instructionalPeriods[0] > 1) {
               addConflict({
                 id: `conf-cls-late-start-${cls.id}-${day}`,
                 type: 'HARD',
                 code: 'STUDENT_LATE_START',
-                message: `Lớp ${cls.class_code} không học ngay từ Tiết 1 (${this.getDayName(day)} sáng trống Tiết 1..${classPeriodsInSession[0] - 1}) - Bắt buộc học sinh phải học ngay Tiết 1!`,
+                message: `Lớp ${cls.class_code} không học ngay từ Tiết 1 (${this.getDayName(day)} sáng trống Tiết 1..${instructionalPeriods[0] - 1}) - Bắt buộc học sinh phải học ngay Tiết 1!`,
                 day,
                 session,
                 period: 1,
@@ -1816,30 +2534,13 @@ export class SchedulingEngine {
               });
             }
 
-            // Rule: Check Friday Morning SHL
-            if (day === 'FRI' && session === 'MORNING') {
-              const hasPeriod5 = classPeriodsInSession.includes(5);
-              if (!hasPeriod5) {
-                addConflict({
-                  id: `conf-cls-shl-missing-${cls.id}`,
-                  type: 'HARD',
-                  code: 'FRIDAY_SHL_VIOLATION',
-                  message: `Lớp ${cls.class_code} chưa được bố trí tiết Sinh hoạt lớp (SHL) vào Tiết 5 Thứ 6!`,
-                  day,
-                  session,
-                  period: 5,
-                  class_id: cls.id,
-                });
-              }
-            }
-
             // Check Internal Gaps (không được trống tiết giữa buổi)
-            if (classPeriodsInSession.length > 1) {
-              for (let k = 0; k < classPeriodsInSession.length - 1; k++) {
-                const gap = classPeriodsInSession[k + 1] - classPeriodsInSession[k] - 1;
+            if (instructionalPeriods.length > 1) {
+              for (let k = 0; k < instructionalPeriods.length - 1; k++) {
+                const gap = instructionalPeriods[k + 1] - instructionalPeriods[k] - 1;
                 if (gap > 0) {
                   for (let gOffset = 1; gOffset <= gap; gOffset++) {
-                    const emptyPeriod = classPeriodsInSession[k] + gOffset;
+                    const emptyPeriod = instructionalPeriods[k] + gOffset;
                     addConflict({
                       id: `conf-cls-gap-${cls.id}-${day}-${session}-${emptyPeriod}`,
                       type: 'HARD',
@@ -1973,6 +2674,7 @@ export class SchedulingEngine {
 
     const metrics = this.calculateMetrics(finalEntries, totalRequired, db.classes, db.teachers);
     const conflicts = this.detectConflicts(finalEntries);
+    const success = conflicts.length === 0 && bestChromosome.hardViolations === 0;
 
     const versionCode = `V${db.timetableVersions.length + 1}.0-GA`;
     const versionName = `TKB Thuật toán Di truyền (${new Date().toLocaleTimeString('vi-VN')})`;
@@ -1985,7 +2687,7 @@ export class SchedulingEngine {
       description: `Thuật toán di truyền (GA) - Thích nghi: ${bestChromosome.fitness} - Vi phạm: ${bestChromosome.hardViolations}`,
       score: metrics.score,
       metrics,
-      is_active: true,
+      is_active: success,
       created_by: 'Thuật toán Di truyền (GA)',
       created_at: new Date().toISOString(),
     };
@@ -1993,7 +2695,7 @@ export class SchedulingEngine {
     const executionTime = Math.round(performance.now() - startTime);
 
     const result: SchedulingResult = {
-      success: conflicts.length === 0 && bestChromosome.hardViolations === 0,
+      success,
       version_id: versionId,
       scheduled_count: finalEntries.length,
       unscheduled_count: Math.max(0, totalRequired - finalEntries.length),
@@ -2015,7 +2717,7 @@ export class SchedulingEngine {
       },
     };
 
-    this.storage.saveTimetableVersion(versionRecord, finalEntries);
+    this.storage.saveTimetableVersion(versionRecord, finalEntries, success);
     return result;
   }
 
@@ -2030,3 +2732,4 @@ export class SchedulingEngine {
     return names[day] || day;
   }
 }
+

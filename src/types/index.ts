@@ -35,6 +35,7 @@ export interface SchoolSettings {
   school_year: string; // e.g. "2026-2027"
   semester: number; // 1 or 2
   morning_periods: number; // 5
+  morning_periods_by_day?: Partial<Record<DayOfWeek, number>>;
   afternoon_periods: number; // 4
   school_days: DayOfWeek[];
   minimum_afternoon_periods: number; // 0, 1, 2, 3, 4
@@ -276,8 +277,8 @@ export interface SchedulingConfig {
   max_iterations: number; // 50000
   timeout_ms: number; // 15000
   four_period_morning_days?: DayOfWeek[]; // Default: ['TUE', 'THU']
-  enforce_uniform_four_period_days?: boolean; // Default: true (đồng loạt từ khối 6 đến khối 9)
-  max_solver_attempts?: number; // Number of multi-case exploration passes (default: 60)
+  enforce_uniform_four_period_days?: boolean; // Default: false; optionally cap selected mornings at 4 periods
+  max_solver_attempts?: number; // Number of multi-case exploration passes (default: 160)
   deep_search?: boolean; // Enable exhaustive multi-heuristic case testing (default: true)
 }
 
@@ -328,11 +329,15 @@ export interface SchedulingResult {
     teacher_id: string;
     teacherName: string;
     missing_periods: number;
+    /** Weekly quota equivalent; Tin học's two-period biweekly block counts as one. */
+    missing_required_periods?: number;
     reasons: string[];
   }[];
   conflicts: ConflictDetail[];
   execution_time_ms: number;
   attempts_count?: number;
+  solver_diagnostics?: string[];
+  solver_status?: 'OPTIMAL' | 'FEASIBLE' | 'INFEASIBLE' | 'UNKNOWN' | 'MODEL_INVALID';
   verification_status?: {
     passed_all_mandatory_rules: boolean;
     rule_p1_start_passed: boolean;
@@ -350,10 +355,12 @@ export interface TeacherDayOffSuggestion {
   full_name: string;
   department: string;
   is_homeroom: boolean;
+  teaches_hdtn: boolean;
   homeroom_class_code?: string;
   total_periods: number;
   current_day_off?: DayOfWeek;
   suggested_day_off: DayOfWeek;
+  can_take_day_off: boolean;
   alternative_days: DayOfWeek[];
   reason: string;
 }

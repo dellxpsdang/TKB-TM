@@ -58,15 +58,65 @@ export interface AppDatabase {
   informaticsGradeConfigs?: Record<number, GradeInformaticsConfig>;
 }
 
-const STORAGE_KEY = 'THCS_TIMETABLE_DB_V1';
+export const LEGACY_STORAGE_KEY = 'THCS_TIMETABLE_DB_V1';
+export const LOCAL_DATABASE_KEY = 'THCS_TIMETABLE_DB_V2';
+const PENDING_CLOUD_DATABASE_KEY = 'THCS_TIMETABLE_PENDING_CLOUD_SYNC_V1';
+
+type DatabaseWriter = (data: AppDatabase) => Promise<void>;
+
+function cloneDatabase(data: AppDatabase): AppDatabase {
+  return JSON.parse(JSON.stringify(data)) as AppDatabase;
+}
 
 export class StorageService {
   private static instance: StorageService;
   private db: AppDatabase;
   private listeners: Set<() => void> = new Set();
+  private currentRole: UserRole | null = null;
+  private lastPersistedDb: AppDatabase | null = null;
+  private databaseWriter: DatabaseWriter | null = null;
+  private writeQueue: Promise<void> = Promise.resolve();
+  private writeError: string | null = null;
+  private pendingCloudDatabase: AppDatabase | null = null;
+  private cloudRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private cloudRetryAttempt = 0;
+  private readonly persistLocal: boolean;
 
-  private constructor() {
-    this.db = this.loadDatabase();
+  private constructor(persistLocal = true) {
+    this.persistLocal = persistLocal;
+    const defaults = this.createDefaultDatabase();
+    let savedDatabase: AppDatabase | null = null;
+    if (persistLocal) {
+      try {
+        const saved = typeof localStorage === 'undefined'
+          ? null
+          : localStorage.getItem(LOCAL_DATABASE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
+        if (saved) {
+          const parsed = JSON.parse(saved) as Partial<AppDatabase>;
+          if (parsed.schoolSettings && Array.isArray(parsed.classes) && Array.isArray(parsed.teachers)) {
+            savedDatabase = parsed as AppDatabase;
+          }
+        }
+      } catch (error) {
+        console.warn('Could not load the local database; starting with the default database:', error);
+      }
+    }
+    this.db = this.sanitizeAndMigrate(savedDatabase || defaults);
+    if (persistLocal) {
+      try {
+        const pending = localStorage.getItem(PENDING_CLOUD_DATABASE_KEY);
+        if (pending) {
+          const parsed = JSON.parse(pending) as Partial<AppDatabase>;
+          if (parsed.schoolSettings && Array.isArray(parsed.classes) && Array.isArray(parsed.teachers)) {
+            this.pendingCloudDatabase = this.sanitizeAndMigrate(parsed as AppDatabase);
+          }
+        }
+      } catch (error) {
+        console.warn('Could not load the pending Firebase sync snapshot:', error);
+      }
+    }
+    this.lastPersistedDb = cloneDatabase(this.db);
+    if (persistLocal) this.persistLocalDatabase(this.db);
   }
 
   public static getInstance(): StorageService {
@@ -74,21 +124,6 @@ export class StorageService {
       StorageService.instance = new StorageService();
     }
     return StorageService.instance;
-  }
-
-  private loadDatabase(): AppDatabase {
-    try {
-      const serialized = localStorage.getItem(STORAGE_KEY);
-      if (serialized) {
-        const parsed = JSON.parse(serialized);
-        if (parsed && parsed.schoolSettings && parsed.classes && parsed.teachers) {
-          return this.sanitizeAndMigrate(parsed);
-        }
-      }
-    } catch (e) {
-      console.warn('Failed to load DB from localStorage, initializing defaults:', e);
-    }
-    return this.createDefaultDatabase();
   }
 
   private sanitizeAndMigrate(db: AppDatabase): AppDatabase {
@@ -151,22 +186,25 @@ export class StorageService {
         db.schedulingConfig.four_period_morning_days = ['TUE', 'THU'];
       }
       if (db.schedulingConfig.enforce_uniform_four_period_days === undefined) {
-        db.schedulingConfig.enforce_uniform_four_period_days = true;
+        db.schedulingConfig.enforce_uniform_four_period_days = false;
       }
     }
 
-    // 6. Auto-migrate to 16 classes & 32 teachers standard dataset if existing database has fewer than 16 classes
-    if (!db.classes || db.classes.length < 16 || !db.teachers || db.teachers.length < 32) {
-      db.classes = [...initialClasses];
-      db.teachers = [...initialTeachers];
-      db.rooms = [...initialRooms];
-      const { assignments, requirements } = generateInitialAssignments();
-      db.teachingAssignments = [...assignments];
-      db.teachingRequirements = [...requirements];
-      db.teacherAvailability = [...initialTeacherAvailability];
-      db.classAvailability = [...initialClassAvailability];
-      db.fixedPeriods = [...initialFixedPeriods];
-    }
+    // 6. Restore missing collections without replacing user-managed records.
+    // Older versions replaced all school data when a database had fewer than
+    // 16 classes or 32 teachers, which silently destroyed legitimate data.
+    db.academicWeeks = Array.isArray(db.academicWeeks) ? db.academicWeeks : [...initialAcademicWeeks];
+    db.classes = Array.isArray(db.classes) ? db.classes : [...initialClasses];
+    db.teachers = Array.isArray(db.teachers) ? db.teachers : [...initialTeachers];
+    db.subjects = Array.isArray(db.subjects) ? db.subjects : [...initialSubjects];
+    db.rooms = Array.isArray(db.rooms) ? db.rooms : [...initialRooms];
+    db.teachingAssignments = Array.isArray(db.teachingAssignments) ? db.teachingAssignments : [];
+    db.teachingRequirements = Array.isArray(db.teachingRequirements) ? db.teachingRequirements : [];
+    db.teacherAvailability = Array.isArray(db.teacherAvailability) ? db.teacherAvailability : [...initialTeacherAvailability];
+    db.classAvailability = Array.isArray(db.classAvailability) ? db.classAvailability : [...initialClassAvailability];
+    db.timetableVersions = Array.isArray(db.timetableVersions) ? db.timetableVersions : [];
+    db.timetableEntries = Array.isArray(db.timetableEntries) ? db.timetableEntries : [];
+    db.userRole = db.userRole || 'ADMIN';
 
     // 7. Prune any duplicate timetable entries in storage
     if (db.timetableEntries && Array.isArray(db.timetableEntries)) {
@@ -204,45 +242,165 @@ export class StorageService {
       schedulingConfig: { ...initialSchedulingConfig },
       userRole: 'ADMIN',
     };
-    this.saveDatabase(newDb);
     return newDb;
   }
 
-  private saveDatabase(data: AppDatabase) {
-    try {
-      // 1. Storage Optimization: Keep max 6 timetable versions and prune orphaned entries
-      if (data.timetableVersions && data.timetableVersions.length > 6) {
-        const activeId = data.timetableVersions.find((v) => v.is_active)?.id;
-        const keptVersions = data.timetableVersions.slice(0, 6);
-        if (activeId && !keptVersions.some((v) => v.id === activeId)) {
-          const activeVer = data.timetableVersions.find((v) => v.id === activeId);
-          if (activeVer) keptVersions[keptVersions.length - 1] = activeVer;
-        }
-        data.timetableVersions = keptVersions;
-      }
+  /** Create an isolated in-memory store for tests without reading or writing school data. */
+  public static createIsolatedTestInstance(): StorageService {
+    return new StorageService(false);
+  }
 
-      if (data.timetableVersions && data.timetableEntries) {
-        const validVersionIds = new Set(data.timetableVersions.map((v) => v.id));
-        data.timetableEntries = data.timetableEntries.filter((e) => validVersionIds.has(e.version_id));
-      }
-
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-      this.notifyListeners();
-    } catch (e) {
-      console.warn('Failed to save to localStorage, attempting emergency cleanup:', e);
-      try {
-        // Emergency cleanup if quota exceeded: keep only the latest active version
-        if (data.timetableVersions && data.timetableVersions.length > 1) {
-          const activeVer = data.timetableVersions.find((v) => v.is_active) || data.timetableVersions[0];
-          data.timetableVersions = [activeVer];
-          data.timetableEntries = data.timetableEntries.filter((e) => e.version_id === activeVer.id);
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-          this.notifyListeners();
-        }
-      } catch (innerErr) {
-        console.error('Emergency cleanup save also failed:', innerErr);
-      }
+  public setDatabaseWriter(writer: DatabaseWriter | null) {
+    this.databaseWriter = writer;
+    if (this.cloudRetryTimer) {
+      clearTimeout(this.cloudRetryTimer);
+      this.cloudRetryTimer = null;
     }
+    if (!writer) return;
+
+    if (this.pendingCloudDatabase) {
+      // Restore unsynced local edits after the cloud snapshot is loaded, then retry them first.
+      this.db = cloneDatabase(this.pendingCloudDatabase);
+      this.notifyListeners();
+      this.enqueuePendingCloudWrite();
+    }
+  }
+
+  /** True while a local snapshot still needs to be written to Firebase. */
+  public hasPendingCloudSync(): boolean {
+    return this.pendingCloudDatabase !== null;
+  }
+
+  public initializeDatabase(data: AppDatabase) {
+    this.db = this.sanitizeAndMigrate(cloneDatabase(data));
+    this.lastPersistedDb = cloneDatabase(this.db);
+    this.writeError = null;
+    this.persistLocalDatabase(this.db);
+    this.notifyListeners();
+  }
+
+  private persistLocalDatabase(data: AppDatabase) {
+    if (!this.persistLocal) return;
+    try {
+      if (typeof localStorage === 'undefined') return;
+      localStorage.setItem(LOCAL_DATABASE_KEY, JSON.stringify(data));
+    } catch (error) {
+      console.warn('Could not save the local database copy:', error);
+    }
+  }
+
+  private persistPendingCloudDatabase(data: AppDatabase | null) {
+    if (!this.persistLocal) return;
+    try {
+      if (typeof localStorage === 'undefined') return;
+      if (data) localStorage.setItem(PENDING_CLOUD_DATABASE_KEY, JSON.stringify(data));
+      else localStorage.removeItem(PENDING_CLOUD_DATABASE_KEY);
+    } catch (error) {
+      console.warn('Could not persist the pending Firebase sync snapshot:', error);
+    }
+  }
+
+  private scheduleCloudRetry() {
+    if (!this.databaseWriter || !this.pendingCloudDatabase || this.cloudRetryTimer) return;
+    const delay = Math.min(30 * 60_000, 60_000 * (2 ** Math.min(this.cloudRetryAttempt, 5)));
+    this.cloudRetryAttempt += 1;
+    this.cloudRetryTimer = setTimeout(() => {
+      this.cloudRetryTimer = null;
+      this.enqueuePendingCloudWrite();
+    }, delay);
+  }
+
+  private enqueuePendingCloudWrite() {
+    if (!this.databaseWriter || !this.pendingCloudDatabase) return;
+    const snapshot = this.pendingCloudDatabase;
+    this.writeQueue = this.writeQueue
+      .then(async () => {
+        if (!this.databaseWriter) return;
+        await this.databaseWriter(snapshot);
+        if (this.pendingCloudDatabase === snapshot) {
+          this.pendingCloudDatabase = null;
+          this.persistPendingCloudDatabase(null);
+          this.persistLocalDatabase(snapshot);
+          this.lastPersistedDb = snapshot;
+        }
+        this.cloudRetryAttempt = 0;
+        const hadError = this.writeError !== null;
+        this.writeError = null;
+        if (hadError) this.notifyListeners();
+        if (this.pendingCloudDatabase) this.enqueuePendingCloudWrite();
+      })
+      .catch((error: unknown) => {
+        this.writeError = error instanceof Error ? error.message : String(error);
+        // Keep a recoverable local copy when Firebase is unavailable or over quota.
+        if (this.pendingCloudDatabase) this.persistLocalDatabase(this.pendingCloudDatabase);
+        this.persistPendingCloudDatabase(this.pendingCloudDatabase);
+        console.error('Firebase database write failed; an automatic retry is scheduled:', error);
+        this.notifyListeners();
+        this.scheduleCloudRetry();
+      });
+  }
+
+  public getPersistenceError(): string | null {
+    return this.writeError;
+  }
+
+  /** Wait until all queued database writes have completed. */
+  public async waitForPendingWrites(): Promise<void> {
+    await this.writeQueue;
+  }
+
+  private saveDatabase(data: AppDatabase) {
+    if (this.currentRole !== 'ADMIN') {
+      if (this.lastPersistedDb) this.db = cloneDatabase(this.lastPersistedDb);
+      this.notifyListeners();
+      return;
+    }
+
+    // Keep max 6 timetable versions and prune entries belonging to removed versions.
+    if (data.timetableVersions && data.timetableVersions.length > 6) {
+      const activeId = data.timetableVersions.find((v) => v.is_active)?.id;
+      const keptVersions = data.timetableVersions.slice(0, 6);
+      if (activeId && !keptVersions.some((v) => v.id === activeId)) {
+        const activeVer = data.timetableVersions.find((v) => v.id === activeId);
+        if (activeVer) keptVersions[keptVersions.length - 1] = activeVer;
+      }
+      data.timetableVersions = keptVersions;
+    }
+
+    if (data.timetableVersions && data.timetableEntries) {
+      const validVersionIds = new Set(data.timetableVersions.map((v) => v.id));
+      data.timetableEntries = data.timetableEntries.filter((e) => validVersionIds.has(e.version_id));
+    }
+
+    if (!this.databaseWriter) {
+      this.persistLocalDatabase(data);
+      this.lastPersistedDb = cloneDatabase(data);
+      this.writeError = null;
+      this.notifyListeners();
+      return;
+    }
+
+    const snapshot = cloneDatabase(data);
+    this.pendingCloudDatabase = snapshot;
+    this.writeQueue = this.writeQueue.then(() => this.databaseWriter!(snapshot)).then(() => {
+      if (this.pendingCloudDatabase === snapshot) {
+        this.pendingCloudDatabase = null;
+        this.persistPendingCloudDatabase(null);
+        this.persistLocalDatabase(snapshot);
+        this.lastPersistedDb = snapshot;
+      }
+      this.cloudRetryAttempt = 0;
+      const hadError = this.writeError !== null;
+      this.writeError = null;
+      if (hadError) this.notifyListeners();
+    }).catch((error: unknown) => {
+      this.writeError = error instanceof Error ? error.message : String(error);
+      if (this.pendingCloudDatabase) this.persistLocalDatabase(this.pendingCloudDatabase);
+      this.persistPendingCloudDatabase(this.pendingCloudDatabase);
+      console.error('Firebase database write failed; an automatic retry is scheduled:', error);
+      this.scheduleCloudRetry();
+    });
+    this.notifyListeners();
   }
 
   public subscribe(listener: () => void): () => void {
@@ -356,11 +514,13 @@ export class StorageService {
   public getTimetableEntries(versionId?: string): TimetableEntry[] {
     let list: TimetableEntry[];
     if (!versionId) {
-      const activeVersion = this.db.timetableVersions.find((v) => v.is_active);
-      if (!activeVersion) {
+      const selectedVersion = this.db.timetableVersions.find((v) => v.is_active) || this.db.timetableVersions[0];
+      if (!selectedVersion) {
         list = this.db.timetableEntries;
       } else {
-        list = this.db.timetableEntries.filter((e) => e.version_id === activeVersion.id);
+        // If no schedule has passed validation yet, show only the newest draft
+        // instead of combining every failed attempt into one inflated count.
+        list = this.db.timetableEntries.filter((e) => e.version_id === selectedVersion.id);
       }
     } else {
       list = this.db.timetableEntries.filter((e) => e.version_id === versionId);
@@ -385,7 +545,7 @@ export class StorageService {
   }
 
   public getUserRole(): UserRole {
-    return this.db.userRole || 'ADMIN';
+    return this.currentRole || 'VIEWER';
   }
 
   // Mutators
@@ -399,8 +559,8 @@ export class StorageService {
   }
 
   public setUserRole(role: UserRole) {
-    this.db.userRole = role;
-    this.saveDatabase(this.db);
+    this.currentRole = role;
+    this.notifyListeners();
   }
 
   public updateSchedulingConfig(config: Partial<SchedulingConfig>) {
@@ -710,8 +870,8 @@ export class StorageService {
   }
 
   /**
-   * Đảm bảo đủ số lượng giáo viên, phòng học và giáo viên chủ nhiệm tương ứng với số lượng lớp
-   * Tự động bổ sung giáo viên khi số tiết yêu cầu vượt quá định mức tối đa của giáo viên hiện có
+   * Gán GVCN và phòng học cho lớp còn thiếu. Danh sách giáo viên do người dùng quản lý,
+   * không tự sinh giáo viên giả khi tính thấy thiếu định mức.
    */
   public ensureResourcesForClasses(): void {
     if (this.db.classes.length === 0) return;
@@ -719,7 +879,7 @@ export class StorageService {
     let modified = false;
 
     // 1. Phân bổ Giáo viên chủ nhiệm riêng biệt cho từng lớp
-    // Giáo viên chủ nhiệm phải là người có thể tham gia Chào cờ (Thứ 2 Sáng) và Sinh hoạt lớp (Thứ 6)
+    // Giáo viên chủ nhiệm cần sẵn sàng cho Chào cờ đầu tuần.
     const validHomeroomCandidates = this.db.teachers.filter((t) => {
       const isOffMonMorn = this.db.teacherAvailability.some(
         (ta) =>
@@ -728,13 +888,7 @@ export class StorageService {
           (ta.session === 'MORNING' || ta.session === 'ALL_DAY') &&
           ta.availability === 'UNAVAILABLE'
       );
-      const isOffFri = this.db.teacherAvailability.some(
-        (ta) =>
-          ta.teacher_id === t.id &&
-          ta.day_of_week === 'FRI' &&
-          ta.availability === 'UNAVAILABLE'
-      );
-      return !isOffMonMorn && !isOffFri;
+      return !isOffMonMorn;
     });
 
     const hrPool = validHomeroomCandidates.length > 0 ? validHomeroomCandidates : this.db.teachers;
@@ -746,47 +900,9 @@ export class StorageService {
       }
     });
 
-    // 2. Kiểm tra tải từng bộ môn và tự động bổ sung giáo viên nếu thiếu
+    // 2. Không tự thêm giáo viên khi thiếu định mức; chỉ phân công trong danh sách
+    // giáo viên hiện có để tránh sinh ra các hồ sơ GVxx không có người thật.
     const classCount = this.db.classes.length;
-    this.db.subjects.forEach((sub) => {
-      // Tính tổng số tiết bộ môn này cần dạy trên toàn trường
-      let totalNeededPeriods = 0;
-      this.db.classes.forEach((cls) => {
-        const p = sub.periods_per_grade?.[cls.grade] ?? sub.default_periods_per_week ?? 2;
-        totalNeededPeriods += p;
-      });
-
-      // Số giáo viên hiện có của môn này
-      const currentTeachers = this.db.teachers.filter(
-        (t) => t.active && (t.main_subject_id === sub.id || t.department === sub.department)
-      );
-
-      // Định mức chuẩn: mỗi GV THCS dạy tối đa 18 tiết/tuần
-      const neededTeachers = Math.max(1, Math.ceil(totalNeededPeriods / 18));
-
-      if (currentTeachers.length < neededTeachers) {
-        const missingCount = neededTeachers - currentTeachers.length;
-        for (let k = 1; k <= missingCount; k++) {
-          const nextIndex = this.db.teachers.length + 1;
-          const teacherCode = `GV${String(nextIndex).padStart(2, '0')}`;
-          const newTeacher: Teacher = {
-            id: `gv-${sub.subject_code.toLowerCase()}-${nextIndex}`,
-            teacher_code: teacherCode,
-            full_name: `${sub.subject_name} ${currentTeachers.length + k}`,
-            department: sub.department,
-            main_subject_id: sub.id,
-            max_periods_per_day: 6,
-            max_periods_per_week: 19,
-            allow_day_off: true,
-            active: true,
-            created_at: new Date().toISOString(),
-            updated_at: new Date().toISOString(),
-          };
-          this.db.teachers.push(newTeacher);
-          modified = true;
-        }
-      }
-    });
 
     // 3. Đảm bảo phòng học chuyên dụng đáp ứng số lượng lớp
     const gdtcRooms = this.db.rooms.filter((r) => r.active && r.room_type === 'SAN_GDTC');
@@ -998,6 +1114,10 @@ export class StorageService {
 
   // Teacher Availability
   public setTeacherAvailability(item: TeacherAvailability) {
+    if (item.session === 'ALL_DAY' && item.availability === 'UNAVAILABLE') {
+      const conflicts = this.validateTeacherDayOffSchedule([{ teacher_id: item.teacher_id, day: item.day_of_week }], false);
+      if (conflicts.length > 0) throw new Error(conflicts[0]);
+    }
     const index = this.db.teacherAvailability.findIndex(
       (ta) => ta.teacher_id === item.teacher_id && ta.day_of_week === item.day_of_week && ta.session === item.session
     );
@@ -1015,9 +1135,10 @@ export class StorageService {
   }
 
   /**
-   * Tự động tính toán và đề xuất ngày nghỉ (ít nhất 1 ngày/tuần) cho từng giáo viên
+   * Đề xuất ngày nghỉ cho giáo viên đủ điều kiện, đồng thời giữ ít nhất một giáo viên
+   * của mỗi tổ sẵn sàng giảng dạy trong từng ngày học.
    * Cân đối theo:
-   * 1. Giáo viên chủ nhiệm: không xếp nghỉ Thứ 2 (Chào cờ/HĐTN) và Thứ 7 (Sinh hoạt lớp)
+   * 1. Giáo viên chủ nhiệm: tránh nghỉ Thứ 2 (Chào cờ/HĐTN)
    * 2. Rải đều các ngày nghỉ giữa các giáo viên trong cùng Tổ bộ môn
    * 3. Rải đều các ngày nghỉ trong toàn trường
    * 4. Kiểm tra tải tiết giảng dạy (Đảm bảo các ngày còn lại không bị vượt quá định mức tiết/ngày)
@@ -1028,7 +1149,7 @@ export class StorageService {
    *    - Tuyệt đối không để tất cả giáo viên trong cùng một tổ/bộ môn nghỉ trùng cùng 1 ngày (tránh thiếu giáo viên bộ môn).
    *    - Với tổ có N giáo viên, mỗi ngày chỉ cho phép tối đa floor((N - 1) / 2) giáo viên nghỉ (hoặc tối đa 1 GV nếu N <= 2).
    * 2. RÀNG BUỘC GIÁO VIÊN CHỦ NHIỆM (Homeroom Integrity):
-   *    - GVCN bắt buộc có mặt Thứ 2 (Chào cờ, HĐTN) và Thứ 6 (Sinh hoạt lớp, SHL) ➔ Chỉ đề xuất nghỉ Thứ 3, Thứ 4, Thứ 5 (hoặc Thứ 7).
+   *    - GVCN cần có mặt Thứ 2 (Chào cờ, HĐTN); các ngày còn lại có thể đề xuất nghỉ.
    * 3. RÀNG BUỘC ĐỊNH MỨC TIẾT GIẢNG DẠY (Teaching Load Feasibility):
    *    - Kiểm tra số tiết/tuần của từng GV: Đảm bảo các ngày còn lại đủ khả năng gánh tải (<= 5 tiết/ngày).
    * 4. PHÂN BỔ CÂN BẰNG TOÀN TRƯỜNG:
@@ -1039,6 +1160,10 @@ export class StorageService {
     const classes = this.db.classes.filter((c) => c.active);
     const assignments = this.db.teachingAssignments.filter((a) => a.active);
     const schoolDays = this.db.schoolSettings.school_days || ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+    const hdtnSubjectIds = new Set(this.db.subjects.filter((subject) =>
+      subject.id === 'sub-hdtn' || subject.subject_code?.toUpperCase() === 'HDTN' || subject.subject_name.toLowerCase().includes('trải nghiệm')
+    ).map((subject) => subject.id));
+    const hdtnTeacherIds = new Set(assignments.filter((assignment) => hdtnSubjectIds.has(assignment.subject_id)).map((assignment) => assignment.teacher_id));
 
     // 1. Map homeroom class per teacher
     const homeroomMap = new Map<string, ClassItem>();
@@ -1085,10 +1210,10 @@ export class StorageService {
       schoolDays.forEach((d) => (departmentDayCounts[deptName][d] = 0));
     });
 
-    // If preserving existing days off
-    teachers.forEach((t) => {
+    // Existing days are fixed only when generating suggestions for unassigned teachers.
+    if (options?.onlyUnassigned) teachers.forEach((t) => {
       const cur = currentDayOffMap.get(t.id);
-      if (cur && schoolDayCounts[cur] !== undefined) {
+      if (cur && schoolDayCounts[cur] !== undefined && !(cur === 'MON' && hdtnTeacherIds.has(t.id))) {
         schoolDayCounts[cur]++;
         const dept = t.department || 'Bộ môn Chung';
         if (departmentDayCounts[dept]) {
@@ -1105,7 +1230,7 @@ export class StorageService {
     sortedDeptEntries.forEach(([deptName, deptTeachers]) => {
       const deptSize = deptTeachers.length;
       // Max teachers in this department allowed off on same day
-      const maxDeptOffPerDay = deptSize <= 2 ? 1 : Math.max(1, Math.floor(deptSize / 2));
+      const maxDeptOffPerDay = deptSize <= 1 ? 0 : Math.min(deptSize - 1, Math.max(1, Math.floor(deptSize / 2)));
 
       // Sort teachers within department: GVCN first (stricter constraints), then heavy load teachers
       const sortedTeachers = [...deptTeachers].sort((a, b) => {
@@ -1121,10 +1246,13 @@ export class StorageService {
       sortedTeachers.forEach((teacher) => {
         const homeroomClass = homeroomMap.get(teacher.id);
         const isHomeroom = !!homeroomClass;
+        const teachesHdtn = hdtnTeacherIds.has(teacher.id);
         const totalPeriods = teacherPeriodsMap.get(teacher.id) || 0;
         const existingDayOff = currentDayOffMap.get(teacher.id);
+        const existingDayOffAllowed = !!existingDayOff && !(existingDayOff === 'MON' && (isHomeroom || teachesHdtn));
 
-        if (options?.onlyUnassigned && existingDayOff) {
+        if (deptSize === 1) {
+          const allowedFallback = schoolDays.find((day) => !(day === 'MON' && (isHomeroom || teachesHdtn)));
           suggestions.push({
             teacher_id: teacher.id,
             teacher_code: teacher.teacher_code,
@@ -1133,20 +1261,43 @@ export class StorageService {
             is_homeroom: isHomeroom,
             homeroom_class_code: homeroomClass?.class_code,
             total_periods: totalPeriods,
+            teaches_hdtn: teachesHdtn,
+            current_day_off: existingDayOff,
+            suggested_day_off: existingDayOffAllowed ? existingDayOff : allowedFallback || 'WED',
+            can_take_day_off: false,
+            alternative_days: [],
+            reason: `Tổ ${deptName} chỉ có 1 giáo viên; không thể xếp nghỉ trọn ngày mà vẫn bảo đảm có giáo viên môn này mỗi ngày.`,
+          });
+          return;
+        }
+
+        if (options?.onlyUnassigned && existingDayOffAllowed) {
+          suggestions.push({
+            teacher_id: teacher.id,
+            teacher_code: teacher.teacher_code,
+            full_name: teacher.full_name,
+            department: teacher.department,
+            is_homeroom: isHomeroom,
+            homeroom_class_code: homeroomClass?.class_code,
+            total_periods: totalPeriods,
+            teaches_hdtn: teachesHdtn,
             current_day_off: existingDayOff,
             suggested_day_off: existingDayOff,
-            alternative_days: schoolDays.filter((d) => d !== existingDayOff),
+            can_take_day_off: true,
+            alternative_days: schoolDays.filter((d) => d !== existingDayOff && !(d === 'MON' && (isHomeroom || teachesHdtn))),
             reason: `Đã có lịch nghỉ ngày ${existingDayOff} do giáo viên hoặc trường xếp trước đó`,
           });
           return;
         }
 
         // Determine candidate days
-        let candidateDays = [...schoolDays];
+        let candidateDays = [...schoolDays].filter((day) =>
+          (departmentDayCounts[deptName][day] || 0) < maxDeptOffPerDay && !(day === 'MON' && teachesHdtn)
+        );
 
-        // Rule for Homeroom: Strictly avoid MON (Chào cờ/HĐTN) and FRI (Sinh hoạt lớp)
+        // Rule for Homeroom: avoid MON when supervising assembly or Monday activities.
         if (isHomeroom) {
-          candidateDays = candidateDays.filter((d) => d !== 'MON' && d !== 'FRI');
+          candidateDays = candidateDays.filter((d) => d !== 'MON');
           if (candidateDays.length === 0) {
             candidateDays = schoolDays.filter((d) => d !== 'MON');
           }
@@ -1168,10 +1319,6 @@ export class StorageService {
           const deptCountB = departmentDayCounts[deptName][dayB] || 0;
 
           // 1. Department limit strictly enforced: days exceeding capacity get heavily penalized
-          const deptOverflowA = deptCountA >= maxDeptOffPerDay ? 100 : 0;
-          const deptOverflowB = deptCountB >= maxDeptOffPerDay ? 100 : 0;
-          if (deptOverflowA !== deptOverflowB) return deptOverflowA - deptOverflowB;
-
           // 2. Least department collision
           if (deptCountA !== deptCountB) return deptCountA - deptCountB;
 
@@ -1184,17 +1331,27 @@ export class StorageService {
           return (dayPriorityOrder[dayA] || 99) - (dayPriorityOrder[dayB] || 99);
         });
 
-        const chosenDay = candidateDays[0] || schoolDays[0] || 'WED';
+        const canTakeDayOff = candidateDays.length > 0;
+        const safeFallbackDay = schoolDays.find((day) => !(day === 'MON' && (teachesHdtn || isHomeroom)));
+        const chosenDay = candidateDays[0] || (existingDayOffAllowed ? existingDayOff : undefined) || safeFallbackDay || 'WED';
         const altDays = candidateDays.filter((d) => d !== chosenDay);
 
         // Update tracking counters
-        departmentDayCounts[deptName][chosenDay] = (departmentDayCounts[deptName][chosenDay] || 0) + 1;
-        schoolDayCounts[chosenDay] = (schoolDayCounts[chosenDay] || 0) + 1;
+        if (canTakeDayOff) {
+          departmentDayCounts[deptName][chosenDay] = (departmentDayCounts[deptName][chosenDay] || 0) + 1;
+          schoolDayCounts[chosenDay] = (schoolDayCounts[chosenDay] || 0) + 1;
+        }
 
         // Friendly explanatory reason
         let reason = '';
-        if (isHomeroom) {
-          reason = `GVCN ${homeroomClass.class_code}: Tránh T2 (Chào cờ/HĐTN) & T6 (SHL) ➔ Xếp nghỉ ${chosenDay} (Đủ GV dạy)`;
+        if (!canTakeDayOff) {
+          reason = `Tổ ${deptName} đã đạt giới hạn nghỉ ngày trong khi vẫn phải duy trì giáo viên trực dạy.`;
+        } else if (isHomeroom && teachesHdtn) {
+          reason = `GVCN dạy HĐTN: tránh nghỉ Thứ 2 ➔ Đề xuất nghỉ ${chosenDay}.`;
+        } else if (teachesHdtn) {
+          reason = `Được phân công dạy HĐTN: không xếp nghỉ Thứ 2 ➔ Đề xuất nghỉ ${chosenDay}.`;
+        } else if (isHomeroom) {
+          reason = `GVCN ${homeroomClass.class_code}: Tránh T2 (Chào cờ/HĐTN) ➔ Xếp nghỉ ${chosenDay} (Đủ GV dạy)`;
         } else if (deptSize <= 2) {
           reason = `Tổ ${deptName} (${deptSize} GV): So le 100% không trùng ngày ➔ Đề xuất nghỉ ${chosenDay}`;
         } else {
@@ -1209,8 +1366,10 @@ export class StorageService {
           is_homeroom: isHomeroom,
           homeroom_class_code: homeroomClass?.class_code,
           total_periods: totalPeriods,
+          teaches_hdtn: teachesHdtn,
           current_day_off: existingDayOff,
           suggested_day_off: chosenDay,
+          can_take_day_off: canTakeDayOff,
           alternative_days: altDays,
           reason,
         });
@@ -1226,8 +1385,11 @@ export class StorageService {
   public applyTeacherDaysOff(
     items: { teacher_id: string; day: DayOfWeek }[],
     clearExistingAllDayOff: boolean = false
-  ): { appliedCount: number } {
-    if (!items || items.length === 0) return { appliedCount: 0 };
+  ): { appliedCount: number; conflicts: string[] } {
+    if (!items || items.length === 0) return { appliedCount: 0, conflicts: [] };
+
+    const conflicts = this.validateTeacherDayOffSchedule(items, clearExistingAllDayOff);
+    if (conflicts.length > 0) return { appliedCount: 0, conflicts };
 
     const targetTeacherIds = new Set(items.map((i) => i.teacher_id));
 
@@ -1258,7 +1420,56 @@ export class StorageService {
     });
 
     this.saveDatabase(this.db);
-    return { appliedCount: count };
+    return { appliedCount: count, conflicts: [] };
+  }
+
+  public validateTeacherDayOffSchedule(
+    items: { teacher_id: string; day: DayOfWeek }[],
+    clearExistingAllDayOff: boolean = false
+  ): string[] {
+    const activeTeachers = this.db.teachers.filter((teacher) => teacher.active);
+    const hdtnSubjectIds = new Set(this.db.subjects.filter((subject) =>
+      subject.id === 'sub-hdtn' || subject.subject_code?.toUpperCase() === 'HDTN' || subject.subject_name.toLowerCase().includes('trải nghiệm')
+    ).map((subject) => subject.id));
+    const hdtnTeacherIds = new Set(this.db.teachingAssignments.filter((assignment) => assignment.active && hdtnSubjectIds.has(assignment.subject_id)).map((assignment) => assignment.teacher_id));
+    const homeroomTeacherIds = new Set(this.db.classes.filter((classItem) => classItem.active && classItem.homeroom_teacher_id).map((classItem) => classItem.homeroom_teacher_id!));
+    const targetIds = new Set(items.map((item) => item.teacher_id));
+    const dayOffByTeacher = new Map<string, Set<DayOfWeek>>();
+
+    this.db.teacherAvailability.forEach((record) => {
+      if (record.session !== 'ALL_DAY' || record.availability !== 'UNAVAILABLE') return;
+      if (clearExistingAllDayOff && targetIds.has(record.teacher_id)) return;
+      const days = dayOffByTeacher.get(record.teacher_id) || new Set<DayOfWeek>();
+      days.add(record.day_of_week);
+      dayOffByTeacher.set(record.teacher_id, days);
+    });
+    const conflicts: string[] = [];
+    items.forEach(({ teacher_id, day }) => {
+      if (day === 'MON' && (hdtnTeacherIds.has(teacher_id) || homeroomTeacherIds.has(teacher_id))) {
+        const teacher = this.db.teachers.find((item) => item.id === teacher_id);
+        conflicts.push(`${teacher?.full_name || 'Giáo viên'} là GVCN hoặc được phân công HĐTN nên không thể nghỉ Thứ 2.`);
+      }
+      const days = dayOffByTeacher.get(teacher_id) || new Set<DayOfWeek>();
+      days.add(day);
+      dayOffByTeacher.set(teacher_id, days);
+    });
+
+    const departments = new Map<string, Teacher[]>();
+    activeTeachers.forEach((teacher) => {
+      const name = teacher.department || 'Bộ môn Chung';
+      const members = departments.get(name) || [];
+      members.push(teacher);
+      departments.set(name, members);
+    });
+
+    const days = this.db.schoolSettings.school_days || ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+    departments.forEach((members, department) => {
+      days.forEach((day) => {
+        const availableCount = members.filter((teacher) => !dayOffByTeacher.get(teacher.id)?.has(day)).length;
+        if (availableCount === 0) conflicts.push(`Tổ ${department} không còn giáo viên trực dạy vào ${day}.`);
+      });
+    });
+    return conflicts;
   }
 
   /**
@@ -1346,8 +1557,8 @@ export class StorageService {
   public getInformaticsGradeConfigs(): Record<number, GradeInformaticsConfig> {
     if (!this.db.informaticsGradeConfigs) {
       this.db.informaticsGradeConfigs = {
-        6: { grade: 6, mode: 'EVEN_WEEK', periods_per_cycle: 2, allowed_session: 'AFTERNOON' },
-        7: { grade: 7, mode: 'ODD_WEEK', periods_per_cycle: 2, allowed_session: 'AFTERNOON' },
+        6: { grade: 6, mode: 'ODD_WEEK', periods_per_cycle: 2, allowed_session: 'AFTERNOON' },
+        7: { grade: 7, mode: 'EVEN_WEEK', periods_per_cycle: 2, allowed_session: 'AFTERNOON' },
         8: { grade: 8, mode: 'EVEN_WEEK', periods_per_cycle: 2, allowed_session: 'AFTERNOON' },
         9: { grade: 9, mode: 'ODD_WEEK', periods_per_cycle: 2, allowed_session: 'AFTERNOON' },
       };
@@ -1363,7 +1574,7 @@ export class StorageService {
     const configs = this.getInformaticsGradeConfigs();
     const current = configs[grade] || {
       grade,
-      mode: 'EVEN_WEEK',
+      mode: grade === 6 || grade === 9 ? 'ODD_WEEK' : 'EVEN_WEEK',
       periods_per_cycle: 2,
       allowed_session: 'AFTERNOON',
     };
@@ -1494,21 +1705,23 @@ export class StorageService {
   }
 
   public applyOptimizedInformaticsWholeSchool(): { updatedCount: number } {
-    const r6 = this.applyInformaticsGradePattern(6, { mode: 'EVEN_WEEK', periods_per_cycle: 2, allowed_session: 'AFTERNOON' });
-    const r7 = this.applyInformaticsGradePattern(7, { mode: 'ODD_WEEK', periods_per_cycle: 2, allowed_session: 'AFTERNOON' });
+    const r6 = this.applyInformaticsGradePattern(6, { mode: 'ODD_WEEK', periods_per_cycle: 2, allowed_session: 'AFTERNOON' });
+    const r7 = this.applyInformaticsGradePattern(7, { mode: 'EVEN_WEEK', periods_per_cycle: 2, allowed_session: 'AFTERNOON' });
     const r8 = this.applyInformaticsGradePattern(8, { mode: 'EVEN_WEEK', periods_per_cycle: 2, allowed_session: 'AFTERNOON' });
     const r9 = this.applyInformaticsGradePattern(9, { mode: 'ODD_WEEK', periods_per_cycle: 2, allowed_session: 'AFTERNOON' });
     return { updatedCount: r6.updatedCount + r7.updatedCount + r8.updatedCount + r9.updatedCount };
   }
 
   // Timetable Version & Entries
-  public saveTimetableVersion(version: TimetableVersion, entries: TimetableEntry[]) {
-    // Deactivate previous active version
-    this.db.timetableVersions.forEach((v) => {
-      v.is_active = false;
-    });
+  public saveTimetableVersion(version: TimetableVersion, entries: TimetableEntry[], activate = true) {
+    // Keep the current schedule active when saving an incomplete candidate for review.
+    if (activate) {
+      this.db.timetableVersions.forEach((v) => {
+        v.is_active = false;
+      });
+    }
 
-    version.is_active = true;
+    version.is_active = activate;
     const vIndex = this.db.timetableVersions.findIndex((v) => v.id === version.id);
     if (vIndex >= 0) {
       this.db.timetableVersions[vIndex] = version;
@@ -1696,8 +1909,8 @@ export class StorageService {
   }
 
   public restoreDatabase(newDb: AppDatabase): boolean {
-    if (newDb && newDb.schoolSettings && newDb.classes && newDb.teachers) {
-      this.db = newDb;
+    if (this.currentRole === 'ADMIN' && newDb && newDb.schoolSettings && newDb.classes && newDb.teachers) {
+      this.db = this.sanitizeAndMigrate(cloneDatabase(newDb));
       this.saveDatabase(this.db);
       return true;
     }
@@ -1709,10 +1922,11 @@ export class StorageService {
   }
 
   public importFullBackup(jsonContent: string): boolean {
+    if (this.currentRole !== 'ADMIN') return false;
     try {
       const parsed = JSON.parse(jsonContent);
       if (parsed.schoolSettings && parsed.classes && parsed.teachers) {
-        this.db = parsed;
+        this.db = this.sanitizeAndMigrate(parsed);
         this.saveDatabase(this.db);
         return true;
       }
@@ -1723,7 +1937,9 @@ export class StorageService {
   }
 
   public resetToDefault() {
+    if (this.currentRole !== 'ADMIN') return;
     this.db = this.createDefaultDatabase();
+    this.saveDatabase(this.db);
   }
 }
 

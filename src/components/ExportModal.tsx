@@ -30,8 +30,6 @@ interface ExportModalProps {
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, storage }) => {
-  if (!isOpen) return null;
-
   const db = storage.getDB();
   const classes = db.classes.filter((c) => c.active);
   const teachers = db.teachers.filter((t) => t.active);
@@ -40,7 +38,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, stora
   const entries = storage.getTimetableEntries();
 
   // 1. Session export mode
-  const [sessionMode, setSessionMode] = useState<ExportSessionMode>('ALL');
+  const [sessionMode, setSessionMode] = useState<ExportSessionMode>('SPLIT_SHEETS');
 
   // 2. Grade filter
   const [gradeFilter, setGradeFilter] = useState<'ALL' | number>('ALL');
@@ -140,7 +138,28 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, stora
         includeRoomInfo,
       };
 
-      ExportService.exportFullSchoolExcel(storage, options);
+      const sessionFilter = sessionMode === 'MAIN_ONLY' ? 'MORNING' : sessionMode === 'CROSS_ONLY' ? 'AFTERNOON' : 'ALL';
+      if (targetScope === 'TEACHER') {
+        ExportService.exportMasterByTeacherColumns(storage, {
+          weekNumber: 1,
+          teacherIds: [selectedTeacherId],
+          sessionFilter,
+          sessionMode,
+          selectedSubjectIds: selectedSubjectIds.length ? selectedSubjectIds : undefined,
+          includeWeekPattern,
+        });
+      } else {
+        ExportService.exportMasterByClassColumns(storage, {
+          weekNumber: 1,
+          sessionMode,
+          classId: targetScope === 'CLASS' ? selectedClassId : undefined,
+          gradeFilter,
+          selectedSubjectIds: selectedSubjectIds.length ? selectedSubjectIds : undefined,
+          includeTeacherName,
+          includeWeekPattern,
+          sessionFilter,
+        });
+      }
       setIsExporting(false);
       setExportSuccess(true);
       setTimeout(() => setExportSuccess(false), 3500);
@@ -148,8 +167,77 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, stora
   };
 
   const handlePrint = () => {
-    window.print();
+    const targetClasses = targetScope === 'CLASS'
+      ? classes.filter((cls) => cls.id === selectedClassId)
+      : gradeFilter === 'ALL'
+      ? classes
+      : classes.filter((cls) => cls.grade === Number(gradeFilter));
+    const teacher = teachers.find((item) => item.id === selectedTeacherId);
+    const printClasses = targetScope === 'TEACHER' && teacher
+      ? targetClasses.filter((cls) => db.teachingAssignments.some((assignment) =>
+        assignment.active && assignment.class_id === cls.id && assignment.teacher_id === teacher.id))
+      : targetClasses;
+    const sessions = sessionMode === 'MAIN_ONLY'
+      ? ['MORNING' as const]
+      : sessionMode === 'CROSS_ONLY'
+      ? ['AFTERNOON' as const]
+      : ['MORNING' as const, 'AFTERNOON' as const];
+    const printEntries = entries.filter((entry) =>
+      (!selectedSubjectIds.length || selectedSubjectIds.includes(entry.subject_id)) &&
+      sessions.includes(entry.session) &&
+      (entry.academic_week_pattern === 'EVERY' || entry.academic_week_pattern === 'ODD') &&
+      (targetScope !== 'TEACHER' || entry.teacher_id === selectedTeacherId));
+    const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (char) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    })[char] || char);
+    const patternLabel = (pattern: string) => pattern === 'ODD' ? ' (lẻ)' : pattern === 'EVEN' ? ' (chẵn)' : '';
+    const dayNames: Record<string, string> = { MON: 'Thứ 2', TUE: 'Thứ 3', WED: 'Thứ 4', THU: 'Thứ 5', FRI: 'Thứ 6' };
+    const sectionHtml = sessions.map((session, sessionIndex) => {
+      const isMorning = session === 'MORNING';
+      const periodCount = isMorning ? settings.morning_periods : settings.afternoon_periods;
+      const headings = targetScope === 'TEACHER'
+        ? [`GV: ${teacher?.full_name || ''}`]
+        : printClasses.map((cls) => `${cls.class_code}`);
+      const rows = ['MON', 'TUE', 'WED', 'THU', 'FRI'].flatMap((day) =>
+        Array.from({ length: periodCount }, (_, index) => {
+          const period = index + 1;
+          const cells = headings.map((_, columnIndex) => {
+            const cls = targetScope === 'TEACHER'
+              ? printClasses.find((item) => printEntries.some((entry) => entry.class_id === item.id && entry.teacher_id === selectedTeacherId && entry.day_of_week === day && entry.session === session && entry.period === period))
+              : printClasses[columnIndex];
+            const entry = printEntries.find((item) => item.day_of_week === day && item.session === session && item.period === period &&
+              (targetScope === 'TEACHER' ? item.teacher_id === selectedTeacherId && item.class_id === cls?.id : item.class_id === cls?.id));
+            if (!entry) return targetScope === 'TEACHER' ? '<td></td>' : '<td></td><td></td>';
+            const subject = subjects.find((item) => item.id === entry.subject_id)?.subject_name || '';
+            const entryTeacher = teachers.find((item) => item.id === entry.teacher_id)?.full_name || '';
+            const className = classes.find((item) => item.id === entry.class_id)?.class_code || '';
+            const roomName = db.rooms.find((item) => item.id === entry.room_id)?.room_name || '';
+            const details = targetScope === 'TEACHER'
+              ? `${className} · ${subject}`
+              : `${subject}${includeTeacherName ? ` - ${entryTeacher}` : ''}${includeRoomInfo && roomName ? ` - ${roomName}` : ''}`;
+            return targetScope === 'TEACHER'
+              ? `<td>${escapeHtml(details)}${includeWeekPattern ? escapeHtml(patternLabel(entry.academic_week_pattern)) : ''}</td>`
+              : `<td>${escapeHtml(subject)}${includeWeekPattern ? escapeHtml(patternLabel(entry.academic_week_pattern)) : ''}</td><td>${includeTeacherName ? escapeHtml(entryTeacher) : ''}</td>`;
+          }).join('');
+          return `<tr>${index === 0 ? `<th rowspan="${periodCount}">${dayNames[day]}</th>` : ''}<th>${period}</th>${cells}</tr>`;
+        }),
+      ).join('');
+      const title = isMorning ? 'BUỔI SÁNG' : 'BUỔI CHIỀU';
+      const pageBreak = sessionMode === 'SPLIT_SHEETS' && sessionIndex > 0 ? ' page-break' : '';
+      const topHeader = headings.map((heading) => targetScope === 'TEACHER' ? `<th rowspan="2">${escapeHtml(heading)}</th>` : `<th colspan="2">Lớp ${escapeHtml(heading)}</th>`).join('');
+      const subHeader = targetScope === 'TEACHER' ? '' : headings.map(() => '<th>Môn</th><th>GV</th>').join('');
+      return `<section class="${pageBreak}"><h2>${title}</h2><table><thead><tr><th rowspan="2">Thứ</th><th rowspan="2">Tiết</th>${topHeader}</tr><tr>${subHeader}</tr></thead><tbody>${rows}</tbody></table></section>`;
+    }).join('');
+    const popup = window.open('', '_blank');
+    if (!popup) return;
+    popup.document.open();
+    popup.document.write(`<!doctype html><html lang="vi"><head><meta charset="utf-8"><title>Thời khóa biểu - ${escapeHtml(settings.school_name)}</title><style>
+      @page{size:A3 landscape;margin:7mm}body{font:8px Arial,sans-serif;color:#111}h1{text-align:center;font-size:16px;margin:0 0 4px}p{text-align:center;margin:0 0 8px}.page-break{break-before:page}h2{font-size:12px;background:#e2e8f0;padding:4px;text-align:center;margin:4px 0}table{border-collapse:collapse;width:100%;table-layout:fixed}th,td{border:1px solid #475569;padding:2px;text-align:center;overflow-wrap:anywhere}thead th{background:#cbd5e1}tbody th{background:#f1f5f9;width:32px}thead th:nth-child(1){width:38px}thead th:nth-child(2){width:22px}
+    </style></head><body><h1>PHÂN HIỆU ${escapeHtml(settings.school_name.toUpperCase())}</h1><p>THỜI KHÓA BIỂU NĂM HỌC ${escapeHtml(settings.school_year)} - HỌC KỲ ${settings.semester}${gradeFilter !== 'ALL' ? ` · Khối ${gradeFilter}` : ''}</p>${sectionHtml}<script>window.onload=()=>{window.focus();window.print();window.onafterprint=()=>window.close()}</script></body></html>`);
+    popup.document.close();
   };
+
+  if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
@@ -233,7 +321,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, stora
                   {sessionMode === 'SPLIT_SHEETS' && <Check className="w-4 h-4 text-teal-600 font-bold" />}
                 </div>
                 <p className="text-[11px] text-slate-500 mt-1 leading-normal">
-                  Sheet 1: TKB Chính khóa Sáng • Sheet 2: TKB Chéo buổi Chiều phụ (kèm phòng máy, sân bãi).
+                  Một file Excel gồm 2 sheet riêng: thời khóa biểu buổi Sáng và thời khóa biểu buổi Chiều.
                 </p>
               </button>
 

@@ -237,7 +237,7 @@ export const RoomManagementView: React.FC<RoomManagementViewProps> = ({ storage 
                     onChange={(e) => setIsSpecialized(e.target.checked)}
                     className="rounded text-emerald-600 focus:ring-emerald-500 w-4 h-4"
                   />
-                  <span>Phòng chuyên dụng (kiểm tra xung đột phòng khi xếp TKB)</span>
+                  <span>Phòng chuyên dụng</span>
                 </label>
               </div>
 

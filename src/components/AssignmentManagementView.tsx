@@ -78,6 +78,16 @@ export const AssignmentManagementView: React.FC<AssignmentManagementViewProps> =
   const [subjectId, setSubjectId] = useState('');
   const [periodsPerWeek, setPeriodsPerWeek] = useState<number>(4);
   const [notes, setNotes] = useState('');
+  const [bulkTeacherId, setBulkTeacherId] = useState('');
+  const [bulkSelectedSubjects, setBulkSelectedSubjects] = useState<Set<string>>(new Set());
+  const [bulkPeriods, setBulkPeriods] = useState<Record<string, number>>({});
+  const [bulkClassSearch, setBulkClassSearch] = useState('');
+  const [bulkGradeFilter, setBulkGradeFilter] = useState('ALL');
+  const [bulkSubjectSearch, setBulkSubjectSearch] = useState('');
+  const [quickAddClassId, setQuickAddClassId] = useState('');
+  const [quickAddSubjectId, setQuickAddSubjectId] = useState('');
+  const [quickAddPeriods, setQuickAddPeriods] = useState(1);
+  const [periodDrafts, setPeriodDrafts] = useState<Record<string, string>>({});
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
@@ -110,6 +120,17 @@ export const AssignmentManagementView: React.FC<AssignmentManagementViewProps> =
       return true;
     });
   }, [assignments, classes, teachers, subjects, selectedClassFilter, selectedTeacherFilter, selectedSubjectFilter, searchTerm]);
+
+  const matrixClasses = useMemo(() => classes.filter((cls) => cls.active &&
+    (!selectedClassFilter || cls.id === selectedClassFilter) &&
+    (!selectedTeacherFilter || filteredAssignments.some((a) => a.class_id === cls.id)) &&
+    (!searchTerm.trim() || `${cls.class_code} ${cls.class_name}`.toLowerCase().includes(searchTerm.trim().toLowerCase()) || filteredAssignments.some((a) => a.class_id === cls.id))),
+  [classes, selectedClassFilter, selectedTeacherFilter, searchTerm, filteredAssignments]);
+  const matrixSubjects = useMemo(() => subjects.filter((subject) => subject.active &&
+    (!selectedSubjectFilter || subject.id === selectedSubjectFilter) &&
+    (!selectedTeacherFilter || filteredAssignments.some((a) => a.subject_id === subject.id)) &&
+    (!searchTerm.trim() || `${subject.subject_name} ${subject.subject_code}`.toLowerCase().includes(searchTerm.trim().toLowerCase()) || filteredAssignments.some((a) => a.subject_id === subject.id))),
+  [subjects, selectedSubjectFilter, selectedTeacherFilter, searchTerm, filteredAssignments]);
 
   // Bulk selection logic
   const isAllSelected =
@@ -231,19 +252,14 @@ export const AssignmentManagementView: React.FC<AssignmentManagementViewProps> =
 
   const openAddModal = () => {
     setEditingAsg(null);
-    const firstClassId = classes[0]?.id || '';
-    const firstSubjectId = subjects[0]?.id || '';
-    setClassId(firstClassId);
-    setTeacherId(teachers[0]?.id || '');
-    setSubjectId(firstSubjectId);
-
-    const cls = classes[0];
-    const sub = subjects[0];
-    if (cls && sub && sub.periods_per_grade) {
-      setPeriodsPerWeek(sub.periods_per_grade[cls.grade] ?? 4);
-    } else {
-      setPeriodsPerWeek(4);
-    }
+    const initialTeacherId = teachers.find((teacher) => teacher.active)?.id || '';
+    const existingKeys = assignments.filter((assignment) => assignment.teacher_id === initialTeacherId).map((assignment) => bulkKey(assignment.class_id, assignment.subject_id));
+    setBulkTeacherId(initialTeacherId);
+    setBulkSelectedSubjects(new Set(existingKeys));
+    setBulkPeriods(Object.fromEntries(assignments.filter((assignment) => assignment.teacher_id === initialTeacherId).map((assignment) => [bulkKey(assignment.class_id, assignment.subject_id), assignment.periods_per_week])));
+    setBulkClassSearch('');
+    setBulkGradeFilter('ALL');
+    setBulkSubjectSearch('');
     setNotes('');
     setIsModalOpen(true);
   };
@@ -284,31 +300,152 @@ export const AssignmentManagementView: React.FC<AssignmentManagementViewProps> =
     showToast(editingAsg ? 'Đã cập nhật phân công chuyên môn!' : 'Đã thêm phân công chuyên môn mới!');
   };
 
+  const bulkKey = (classKey: string, subjectKey: string) => `${classKey}::${subjectKey}`;
+
+  const getDefaultPeriods = (classKey: string, subjectKey: string) => {
+    const cls = classes.find((item) => item.id === classKey);
+    const sub = subjects.find((item) => item.id === subjectKey);
+    if (!cls || !sub) return 1;
+    return sub.periods_per_grade?.[cls.grade] ?? sub.default_periods_per_week ?? 4;
+  };
+
+  const toggleBulkSubject = (classKey: string, subjectKey: string) => {
+    const key = bulkKey(classKey, subjectKey);
+    setBulkSelectedSubjects((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+    setBulkPeriods((current) => ({
+      ...current,
+      [key]: current[key] ?? getDefaultPeriods(classKey, subjectKey),
+    }));
+  };
+
+  const handleSaveBulkAssignments = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bulkTeacherId || bulkSelectedSubjects.size === 0) return;
+
+    const selected = Array.from(bulkSelectedSubjects);
+    const deselectedAssignments = assignments.filter((assignment) =>
+      assignment.teacher_id === bulkTeacherId && !bulkSelectedSubjects.has(bulkKey(assignment.class_id, assignment.subject_id))
+    );
+    if (deselectedAssignments.length) {
+      storage.deleteMultipleAssignments(deselectedAssignments.map((assignment) => assignment.id));
+    }
+    for (const key of selected) {
+      const [selectedClassId, selectedSubjectId] = key.split('::');
+      const cls = classes.find((item) => item.id === selectedClassId);
+      const sub = subjects.find((item) => item.id === selectedSubjectId);
+      if (!cls || !sub) continue;
+
+      const existing = assignments.find((item) => item.class_id === cls.id && item.subject_id === sub.id);
+      const periods = Math.max(1, Number(bulkPeriods[key] ?? getDefaultPeriods(cls.id, sub.id)) || 1);
+      storage.saveAssignment({
+        id: existing?.id ?? `asg-${cls.id}-${sub.subject_code.toLowerCase()}`,
+        class_id: cls.id,
+        teacher_id: bulkTeacherId,
+        subject_id: sub.id,
+        periods_per_week: periods,
+        notes: notes || undefined,
+        active: true,
+      }, {
+        periods_per_cycle: periods,
+        allowed_session: sub.allowed_session,
+        preferred_session: sub.preferred_session,
+      });
+    }
+
+    await storage.waitForPendingWrites();
+    const persistenceError = storage.getPersistenceError();
+    if (persistenceError) {
+      showToast(`Chưa đồng bộ được PCCM: ${persistenceError}`);
+      return;
+    }
+
+    setAssignments([...storage.getTeachingAssignments()]);
+    setIsModalOpen(false);
+    showToast(`Đã lưu ${selected.length} môn phân công cho giáo viên.`);
+  };
+
   // Quick statistics
   const totalPeriods = useMemo(() => {
     return assignments.reduce((sum, a) => sum + (a.periods_per_week || 0), 0);
   }, [assignments]);
 
+  const selectedTeacher = teachers.find((teacher) => teacher.id === selectedTeacherFilter);
+  const selectedTeacherAssignments = useMemo(
+    () => assignments.filter((assignment) => assignment.teacher_id === selectedTeacherFilter),
+    [assignments, selectedTeacherFilter]
+  );
+  const selectedTeacherPeriods = selectedTeacherAssignments.reduce(
+    (sum, assignment) => sum + (assignment.periods_per_week || 0),
+    0
+  );
+
+  const handleQuickAssignmentUpdate = (assignment: TeachingAssignment, changes: Partial<TeachingAssignment>) => {
+    const updated = { ...assignment, ...changes };
+    const requirement = storage.getTeachingRequirements().find((item) => item.assignment_id === assignment.id);
+    const subject = subjects.find((item) => item.id === updated.subject_id);
+    const subjectChanged = changes.subject_id !== undefined;
+    storage.saveAssignment(updated, {
+      ...(requirement || {}),
+      periods_per_cycle: updated.periods_per_week,
+      allowed_session: subjectChanged ? subject?.allowed_session || 'MORNING' : requirement?.allowed_session || subject?.allowed_session || 'MORNING',
+      preferred_session: subjectChanged ? subject?.preferred_session || 'NONE' : requirement?.preferred_session || subject?.preferred_session || 'NONE',
+    });
+    setAssignments([...storage.getTeachingAssignments()]);
+  };
+
+  const handleQuickAddAssignment = () => {
+    if (!selectedTeacherFilter || !quickAddClassId || !quickAddSubjectId || quickAddPeriods < 1) return;
+    const duplicate = selectedTeacherAssignments.some(
+      (assignment) => assignment.class_id === quickAddClassId && assignment.subject_id === quickAddSubjectId
+    );
+    if (duplicate) {
+      showToast('Giáo viên đã được phân công môn này cho lớp đã chọn.');
+      return;
+    }
+    const subject = subjects.find((item) => item.id === quickAddSubjectId);
+    const id = `asg-${quickAddClassId}-${quickAddSubjectId}-${Date.now()}`;
+    storage.saveAssignment({
+      id,
+      class_id: quickAddClassId,
+      teacher_id: selectedTeacherFilter,
+      subject_id: quickAddSubjectId,
+      periods_per_week: quickAddPeriods,
+      active: true,
+    }, {
+      periods_per_cycle: quickAddPeriods,
+      allowed_session: subject?.allowed_session || 'MORNING',
+      preferred_session: subject?.preferred_session || 'NONE',
+    });
+    setAssignments([...storage.getTeachingAssignments()]);
+    showToast('Đã thêm phân công cho giáo viên.');
+  };
+
   return (
     <div className="space-y-6">
+      <div className={isModalOpen && !editingAsg ? 'hidden' : 'space-y-6'}>
       {/* Header Banner */}
-      <div className="bg-gradient-to-r from-blue-900 via-indigo-900 to-slate-900 text-white rounded-2xl p-5 shadow-sm border border-indigo-800/40">
+      <div className="bg-gradient-to-r from-blue-50 via-sky-50 to-indigo-50 text-slate-800 rounded-2xl p-5 shadow-sm border border-blue-100">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="flex items-start gap-3.5">
-            <div className="w-12 h-12 rounded-xl bg-blue-500/20 flex items-center justify-center border border-blue-400/30 shrink-0">
-              <FileCheck2 className="w-6 h-6 text-blue-300" />
+            <div className="w-12 h-12 rounded-xl bg-blue-100 flex items-center justify-center border border-blue-200 shrink-0">
+              <FileCheck2 className="w-6 h-6 text-blue-700" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-blue-400/20 text-blue-300 border border-blue-300/30">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-white/80 text-blue-700 border border-blue-200">
                   Phân công chuyên môn (PCCM)
                 </span>
                 <h2 className="text-lg font-black tracking-tight">
                   QUẢN LÝ PHÂN CÔNG CHUYÊN MÔN & TẠO MẪU TỰ ĐỘNG
                 </h2>
               </div>
-              <p className="text-xs text-blue-100/90 mt-1 leading-relaxed">
-                Gán giáo viên giảng dạy môn học cho từng lớp theo chuẩn GDPT 2018 • Hỗ trợ <strong>tạo mẫu phân công tự động</strong>, tải <strong>File mẫu Excel chuẩn</strong> (kèm sheet tra cứu mã), và đồng bộ định mức tiết PPCT.
+              <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                Gán giáo viên giảng dạy môn học cho từng lớp theo chuẩn GDPT 2018 • Mẫu Excel mới bố trí <strong>thứ/tiết theo hàng, lớp theo cột</strong>.
               </p>
             </div>
           </div>
@@ -331,15 +468,15 @@ export const AssignmentManagementView: React.FC<AssignmentManagementViewProps> =
             <button
               onClick={() => ExcelImportService.downloadAssignmentTemplate(storage)}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-emerald-800 bg-emerald-100 hover:bg-emerald-200 border border-emerald-300 rounded-xl transition-colors cursor-pointer shadow-xs"
-              title="Tải file Excel mẫu phân công chuyên môn với các sheet tra cứu mã lớp, mã GV, mã môn"
+              title="Tải mẫu PCCM ma trận: hàng là thứ/tiết, cột là lớp; kèm các sheet tra cứu mã"
             >
               <Download className="w-4 h-4 text-emerald-700" />
-              <span>Tải File Mẫu Excel</span>
+              <span>Tải Mẫu Ma Trận (Thứ × Lớp)</span>
             </button>
 
             <button
               onClick={handleSyncPPCT}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-indigo-100 bg-white/10 hover:bg-white/20 border border-white/15 rounded-xl transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-indigo-700 bg-white/80 hover:bg-white border border-indigo-200 rounded-xl transition-colors cursor-pointer"
               title="Tự động cập nhật số tiết theo ma trận PPCT từng khối"
             >
               <Zap className="w-3.5 h-3.5" />
@@ -348,7 +485,7 @@ export const AssignmentManagementView: React.FC<AssignmentManagementViewProps> =
 
             <button
               onClick={() => onOpenImport('ASSIGNMENTS')}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-200 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-xl transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white/80 hover:bg-white border border-slate-200 rounded-xl transition-colors cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5" />
               <span>Import Excel</span>
@@ -505,7 +642,7 @@ export const AssignmentManagementView: React.FC<AssignmentManagementViewProps> =
                 <option value="">Tất cả giáo viên</option>
                 {teachers.map((t) => (
                   <option key={t.id} value={t.id}>
-                    {t.full_name} ({t.teacher_code})
+                    {t.full_name} ({t.teacher_code}) · {assignments.filter((a) => a.teacher_id === t.id).reduce((sum, a) => sum + (a.periods_per_week || 0), 0)} tiết/tuần
                   </option>
                 ))}
               </select>
@@ -522,131 +659,82 @@ export const AssignmentManagementView: React.FC<AssignmentManagementViewProps> =
           </div>
         </div>
 
+        {(!selectedTeacherFilter || selectedTeacher) && (
+          <section className="border-b border-blue-100 bg-blue-50/60 p-4" aria-label="Phân công của giáo viên được chọn">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-bold text-sm text-slate-900">Danh sách giáo viên được phân công</h3>
+                <p className="text-xs text-slate-600">{selectedTeacher ? `${selectedTeacher.teacher_code}${selectedTeacher.department ? ` · ${selectedTeacher.department}` : ''}` : 'Tổng hợp phân công theo giáo viên'}</p>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
+              <table className="w-full min-w-[620px] text-left text-xs">
+                <thead className="bg-slate-100 text-slate-600"><tr>
+                  <th className="w-14 p-2.5 text-center">STT</th><th className="min-w-48 p-2.5">Họ tên</th><th className="p-2.5">Môn dạy</th><th className="w-32 p-2.5 text-right">Tổng tiết</th>
+                </tr></thead>
+                <tbody className="divide-y divide-slate-100">
+                  {teachers.filter((teacher) => !selectedTeacherFilter || teacher.id === selectedTeacherFilter).map((teacher, index) => {
+                    const teacherAssignments = assignments.filter((assignment) => assignment.teacher_id === teacher.id);
+                    if (!teacherAssignments.length) return null;
+                    const subjectIds = Array.from(new Set(teacherAssignments.map((assignment) => assignment.subject_id)));
+                    const subjectSummary = subjectIds.map((subjectId) => {
+                      const subject = subjects.find((item) => item.id === subjectId);
+                      const classCodes = teacherAssignments.filter((assignment) => assignment.subject_id === subjectId).map((assignment) => classes.find((item) => item.id === assignment.class_id)?.class_code).filter(Boolean);
+                      return `${subject?.subject_name || 'Môn'}: ${classCodes.join(', ')}`;
+                    }).join(' · ');
+                    const periodTotal = teacherAssignments.reduce((total, assignment) => total + (assignment.periods_per_week || 0), 0);
+                    return <tr key={teacher.id}><td className="p-2.5 text-center">{index + 1}</td><td className="p-2.5 font-semibold">{teacher.full_name}</td><td className="p-2.5">{subjectSummary}</td><td className="p-2.5 text-right font-bold text-blue-700">{periodTotal}</td></tr>;
+                  })}
+                  {assignments.filter((assignment) => !selectedTeacherFilter || assignment.teacher_id === selectedTeacherFilter).length === 0 && <tr><td colSpan={4} className="p-4 text-center text-slate-500">Chưa có phân công nào.</td></tr>}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="hidden">
+              <label className="min-w-40 flex-1 text-[11px] font-semibold text-slate-600">Thêm lớp<select value={quickAddClassId} onChange={(event) => { const nextClass = event.target.value; setQuickAddClassId(nextClass); setQuickAddPeriods(getDefaultPeriods(nextClass, quickAddSubjectId || subjects[0]?.id || '')); }} className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-2 text-xs">
+                <option value="">Chọn lớp</option>{classes.filter((item) => item.active).map((item) => <option key={item.id} value={item.id}>{item.class_code} · Khối {item.grade}</option>)}
+              </select></label>
+              <label className="min-w-44 flex-1 text-[11px] font-semibold text-slate-600">Môn học<select value={quickAddSubjectId} onChange={(event) => { setQuickAddSubjectId(event.target.value); setQuickAddPeriods(getDefaultPeriods(quickAddClassId || classes.find((item) => item.active)?.id || '', event.target.value)); }} className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-2 text-xs">
+                <option value="">Chọn môn</option>{subjects.filter((item) => item.active).map((item) => <option key={item.id} value={item.id}>{item.subject_name} ({item.subject_code})</option>)}
+              </select></label>
+              <label className="w-28 text-[11px] font-semibold text-slate-600">Tiết/tuần<input type="number" min={1} max={10} value={quickAddPeriods} onChange={(event) => setQuickAddPeriods(Number(event.target.value))} className="mt-1 w-full rounded-md border border-slate-300 px-2 py-2 text-xs font-bold text-blue-700"/></label>
+              <button type="button" onClick={handleQuickAddAssignment} disabled={!quickAddClassId || !quickAddSubjectId || quickAddPeriods < 1} className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-2 text-xs font-bold text-white hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-40"><Plus className="h-4 w-4"/>Thêm phân công</button>
+            </div>
+          </section>
+        )}
+
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left">
-            <thead className="bg-slate-100/80 text-slate-700 font-bold border-b border-slate-200 uppercase text-[11px]">
-              <tr>
-                <th className="p-3.5 w-10 text-center">
-                  <button
-                    type="button"
-                    onClick={handleToggleSelectAll}
-                    className="p-1 rounded hover:bg-slate-200 transition-colors cursor-pointer"
-                    title={isAllSelected ? 'Bỏ chọn tất cả' : 'Chọn tất cả'}
-                  >
-                    {isAllSelected ? (
-                      <CheckSquare className="w-4 h-4 text-blue-600" />
-                    ) : (
-                      <Square className="w-4 h-4 text-slate-400" />
-                    )}
-                  </button>
-                </th>
-                <th className="p-3.5">Lớp Học</th>
-                <th className="p-3.5">Môn Học</th>
-                <th className="p-3.5 text-center">Buổi Học</th>
-                <th className="p-3.5">Giáo Viên Phụ Trách</th>
-                <th className="p-3.5">Tổ Chuyên Môn</th>
-                <th className="p-3.5 text-center">Số Tiết / Tuần</th>
-                <th className="p-3.5">Ghi Chú</th>
-                <th className="p-3.5 text-right">Thao tác</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200 font-medium">
-              {filteredAssignments.map((a) => {
-                const cls = classes.find((c) => c.id === a.class_id);
-                const tch = teachers.find((t) => t.id === a.teacher_id);
-                const sub = subjects.find((s) => s.id === a.subject_id);
-                const isSelected = selectedAsgIds.includes(a.id);
-
-                return (
-                  <tr
-                    key={a.id}
-                    className={`transition-colors ${
-                      isSelected ? 'bg-blue-50/70 hover:bg-blue-50' : 'hover:bg-slate-50'
-                    }`}
-                  >
-                    <td className="p-3.5 text-center">
-                      <button
-                        type="button"
-                        onClick={() => handleToggleAssignment(a.id)}
-                        className="p-1 rounded hover:bg-slate-200 transition-colors cursor-pointer"
-                      >
-                        {isSelected ? (
-                          <CheckSquare className="w-4 h-4 text-blue-600" />
-                        ) : (
-                          <Square className="w-4 h-4 text-slate-400" />
-                        )}
-                      </button>
-                    </td>
-                    <td className="p-3.5 font-bold text-blue-600 text-sm">{cls?.class_code}</td>
-                    <td className="p-3.5 font-bold text-slate-900">
-                      <span className="flex items-center gap-1.5">
-                        <span
-                          className="w-2.5 h-2.5 rounded-full shrink-0"
-                          style={{ backgroundColor: sub?.color || '#3B82F6' }}
-                        />
-                        <span>
-                          {sub?.subject_name} ({sub?.subject_code})
-                        </span>
-                      </span>
-                    </td>
-                    <td className="p-3.5 text-center">
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                          sub?.allowed_session === 'MORNING'
-                            ? 'bg-amber-100 text-amber-800'
-                            : sub?.allowed_session === 'AFTERNOON'
-                            ? 'bg-purple-100 text-purple-800'
-                            : 'bg-blue-100 text-blue-800'
-                        }`}
-                      >
-                        {sub?.allowed_session === 'MORNING'
-                          ? '☀️ Sáng'
-                          : sub?.allowed_session === 'AFTERNOON'
-                          ? '🌙 Chiều'
-                          : '🔄 Cả 2'}
-                      </span>
-                    </td>
-                    <td className="p-3.5 font-semibold text-slate-800">{tch?.full_name}</td>
-                    <td className="p-3.5 text-slate-500">{tch?.department}</td>
-                    <td className="p-3.5 text-center">
-                      <span className="px-2.5 py-0.5 rounded-full text-xs font-black bg-blue-100 text-blue-800">
-                        {a.periods_per_week} tiết/tuần
-                      </span>
-                    </td>
-                    <td className="p-3.5 text-slate-500">{a.notes || '-'}</td>
-                    <td className="p-3.5 text-right space-x-1">
-                      <button
-                        onClick={() => openEditModal(a)}
-                        className="p-1 text-slate-600 hover:text-blue-600 rounded-md hover:bg-slate-100 cursor-pointer"
-                        title="Chỉnh sửa"
-                      >
-                        <Edit2 className="w-4 h-4" />
-                      </button>
-                      <button
-                        onClick={() => openSingleDeleteDialog(a)}
-                        className="p-1 text-slate-400 hover:text-red-600 rounded-md hover:bg-slate-100 cursor-pointer"
-                        title="Xóa phân công"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-
-              {filteredAssignments.length === 0 && (
-                <tr>
-                  <td colSpan={9} className="p-8 text-center text-slate-500">
-                    Chưa có phân công chuyên môn nào phù hợp với bộ lọc tìm kiếm. Bạn có thể bấm <strong>"⚡ Tạo Mẫu PCCM Tự Động"</strong> để hệ thống tự động gán mẫu hoàn chỉnh.
-                  </td>
-                </tr>
-              )}
+          <table className="w-full min-w-max border-collapse text-xs text-left">
+            <thead className="sticky top-0 z-20 bg-slate-100 text-slate-700 uppercase text-[11px]"><tr>
+              <th className="sticky left-0 z-30 min-w-52 border-b border-r bg-slate-100 p-4"><div className="flex items-center gap-2"><button type="button" onClick={handleToggleSelectAll} className="p-1 rounded hover:bg-slate-200">{isAllSelected ? <CheckSquare className="h-4 w-4 text-blue-600" /> : <Square className="h-4 w-4 text-slate-400" />}</button><span>Lớp học</span></div></th>
+              {matrixSubjects.map((subject) => <th key={subject.id} className="min-w-40 border-b border-r bg-slate-100 p-2.5 align-top"><b className="block text-xs text-blue-800 normal-case">{subject.subject_name}</b><span className="mt-0.5 block text-[10px] font-medium text-slate-500 normal-case">{subject.subject_code}</span></th>)}
+            </tr></thead>
+            <tbody className="divide-y divide-slate-200">
+              {matrixClasses.map((cls) => <tr key={cls.id} className="hover:bg-slate-50/70">
+                <th className="sticky left-0 z-10 min-w-44 border-r bg-white p-2.5 align-top"><b className="block text-xs text-slate-900 normal-case">{cls.class_code}</b><span className="mt-0.5 block text-[10px] font-medium text-slate-500 normal-case">{cls.class_name} · Khối {cls.grade}</span></th>
+                {matrixSubjects.map((subject) => {
+                  const cellAssignments = filteredAssignments.filter((a) => a.class_id === cls.id && a.subject_id === subject.id);
+                  return <td key={subject.id} className="min-w-40 border-r p-1.5 align-top">{cellAssignments.length ? <div className="space-y-1.5">{cellAssignments.map((assignment) => {
+                    const teacher = teachers.find((item) => item.id === assignment.teacher_id);
+                    const isSelected = selectedAsgIds.includes(assignment.id);
+                    return <div key={assignment.id} className={isSelected ? 'rounded-lg border border-blue-300 bg-blue-50 p-2' : 'rounded-lg border border-slate-200 bg-white p-2'}>
+                      <div className="flex items-start gap-1.5"><button type="button" onClick={() => handleToggleAssignment(assignment.id)} className="mt-0.5 p-0.5 rounded">{isSelected ? <CheckSquare className="h-3.5 w-3.5 text-blue-600" /> : <Square className="h-3.5 w-3.5 text-slate-400" />}</button>
+                        <div className="min-w-0 flex-1"><p className="font-bold text-xs text-slate-800 normal-case">{teacher?.full_name || 'Chưa rõ giáo viên'}</p><p className="truncate text-[10px] text-slate-500 normal-case">{teacher?.teacher_code}{teacher?.department ? ' · ' + teacher.department : ''}</p><span className="mt-1 inline-flex rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-black text-blue-800 normal-case">{assignment.periods_per_week} tiết/tuần</span>{assignment.notes && <p className="mt-1 text-[10px] text-slate-500 normal-case">{assignment.notes}</p>}</div>
+                        <div className="flex flex-col gap-0.5"><button onClick={() => openEditModal(assignment)} className="rounded p-1 text-slate-500 hover:bg-blue-50 hover:text-blue-700" title="Chỉnh sửa"><Edit2 className="h-3.5 w-3.5" /></button><button onClick={() => openSingleDeleteDialog(assignment)} className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600" title="Xóa"><Trash2 className="h-3.5 w-3.5" /></button></div>
+                      </div>
+                    </div>;
+                  })}</div> : <div className="flex min-h-20 items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50 px-3 py-4 text-center text-[11px] text-slate-400">Chưa phân công</div>}</td>;
+                })}
+              </tr>)}
+              {(matrixSubjects.length === 0 || matrixClasses.length === 0) && <tr><td colSpan={matrixSubjects.length + 1} className="p-10 text-center text-slate-500">Không có phân công phù hợp với bộ lọc.</td></tr>}
             </tbody>
           </table>
         </div>
       </div>
 
       {/* MODAL: KHỞI TẠO MẪU PHÂN CÔNG CHUYÊN MÔN TỰ ĐỘNG */}
+      </div>
       {isGenerateModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95">
@@ -782,13 +870,95 @@ export const AssignmentManagementView: React.FC<AssignmentManagementViewProps> =
         </div>
       )}
 
-      {/* Modal Add / Edit */}
-      {isModalOpen && (
+      {/* Add assignments by teacher and class-subject checklist */}
+      {isModalOpen && !editingAsg && (
+        <section className="w-full min-h-[calc(100vh-8rem)] rounded-2xl border border-slate-200 bg-slate-50 shadow-sm overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 bg-gradient-to-r from-blue-50 to-indigo-50 flex items-center justify-between gap-4">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-blue-700">Thiết lập phân công</p>
+                <h3 className="mt-0.5 text-lg sm:text-xl font-black text-slate-900">Thêm phân công theo lớp và môn</h3>
+                <p className="mt-1 text-sm text-slate-600">Chọn giáo viên, sau đó đánh dấu môn cho từng lớp trong bảng.</p>
+              </div>
+              <button type="button" onClick={() => setIsModalOpen(false)} className="shrink-0 inline-flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-100">
+                <X className="w-4 h-4" /><span>Đóng</span>
+              </button>
+          </div>
+
+            <form onSubmit={handleSaveBulkAssignments} className="flex flex-col">
+              <div className="p-4 sm:p-6 border-b border-slate-200 bg-white grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-[minmax(300px,1.4fr)_minmax(160px,0.65fr)_minmax(200px,0.8fr)_minmax(240px,1fr)] gap-4 items-end">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">Giáo viên phụ trách</label>
+                  <select
+                    value={bulkTeacherId}
+                    onChange={(e) => {
+                      const nextTeacherId = e.target.value;
+                      const teacherAssignments = assignments.filter((assignment) => assignment.teacher_id === nextTeacherId);
+                      setBulkTeacherId(nextTeacherId);
+                      setBulkSelectedSubjects(new Set(teacherAssignments.map((assignment) => bulkKey(assignment.class_id, assignment.subject_id))));
+                      setBulkPeriods(Object.fromEntries(teacherAssignments.map((assignment) => [bulkKey(assignment.class_id, assignment.subject_id), assignment.periods_per_week])));
+                    }}
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm font-semibold"
+                  >
+                    <option value="">Chọn giáo viên</option>
+                    {teachers.filter((teacher) => teacher.active).map((teacher) => (
+                      <option key={teacher.id} value={teacher.id}>{teacher.full_name} ({teacher.teacher_code}) · {teacher.department}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">Khối</label>
+                  <select value={bulkGradeFilter} onChange={(e) => setBulkGradeFilter(e.target.value)} className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm">
+                    <option value="ALL">Tất cả khối</option>
+                    {[6, 7, 8, 9].map((grade) => <option key={grade} value={String(grade)}>Khối {grade}</option>)}
+                  </select>
+                </div>
+                <div className="lg:col-span-1">
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">Tìm lớp</label>
+                  <div className="relative">
+                    <Search className="absolute left-2.5 top-2.5 w-4 h-4 text-slate-400" />
+                    <input value={bulkClassSearch} onChange={(e) => setBulkClassSearch(e.target.value)} placeholder="Mã lớp..." className="w-full bg-white border border-slate-300 rounded-lg pl-8 pr-3 py-2 text-sm" />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">Lọc môn</label>
+                  <input value={bulkSubjectSearch} onChange={(e) => setBulkSubjectSearch(e.target.value)} placeholder="Tên hoặc mã môn..." className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm" />
+                </div>
+              </div>
+
+              <div className="px-5 py-3 bg-blue-50 border-b border-blue-100 flex flex-wrap items-center justify-between gap-2 text-sm">
+                <span className="text-slate-700">Đánh dấu môn để phân công cho giáo viên đã chọn. Có thể chỉnh số tiết/tuần tại từng ô.</span>
+                <span className="font-bold text-blue-800">Đã chọn {bulkSelectedSubjects.size} phân công</span>
+              </div>
+
+              <div className="p-4 sm:p-6 bg-slate-50">
+                {!bulkTeacherId ? (
+                  <div className="rounded-xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500">Chọn giáo viên để bắt đầu phân công.</div>
+                ) : (
+                  <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
+                    <table className="w-full table-auto border-collapse text-xs text-left">
+                      <thead className="bg-slate-100"><tr><th className="sticky left-0 z-10 w-9 border-b-2 border-r bg-slate-100 px-1.5 py-2 text-center">STT</th><th className="w-20 border-b-2 border-r bg-slate-100 px-2 py-2">Tên lớp</th>{subjects.filter((sub) => sub.active && `${sub.subject_name} ${sub.subject_code}`.toLowerCase().includes(bulkSubjectSearch.trim().toLowerCase())).map((sub) => <th key={sub.id} title={sub.subject_name} className="w-12 min-w-10 border-b-2 border-r px-1 py-2 text-center text-[10px] leading-tight"><span className="block break-words">{sub.subject_code || sub.subject_name}</span></th>)}</tr></thead>
+                      <tbody>{classes.filter((cls) => cls.active && (bulkGradeFilter === 'ALL' || cls.grade === Number(bulkGradeFilter)) && `${cls.class_code} ${cls.class_name}`.toLowerCase().includes(bulkClassSearch.trim().toLowerCase())).map((cls, rowIndex) => <tr key={cls.id} className={`border-b-2 border-slate-200 ${rowIndex % 2 ? 'bg-slate-50' : 'bg-white'}`}><td className="sticky left-0 z-10 w-9 border-r border-slate-200 px-1.5 py-1.5 text-center text-[10px] text-slate-500">{rowIndex + 1}</td><th className="w-20 border-r border-slate-200 px-2 py-1.5 text-left font-bold whitespace-nowrap">{cls.class_code}</th>{subjects.filter((sub) => sub.active && `${sub.subject_name} ${sub.subject_code}`.toLowerCase().includes(bulkSubjectSearch.trim().toLowerCase())).map((sub) => { const key = bulkKey(cls.id, sub.id); const existing = assignments.find((item) => item.class_id === cls.id && item.subject_id === sub.id); const checked = bulkSelectedSubjects.has(key); return <td key={sub.id} className={`w-12 border-r border-slate-200 px-1 py-1 text-center ${checked ? 'bg-blue-50' : ''}`}><div className="flex items-center justify-center gap-1"><input type="checkbox" checked={checked} onChange={() => toggleBulkSubject(cls.id, sub.id)} aria-label={`Phân công ${sub.subject_name} cho lớp ${cls.class_code}`} className="h-4 w-4 accent-blue-600" />{checked && <input type="number" min={1} max={10} value={bulkPeriods[key] ?? existing?.periods_per_week ?? getDefaultPeriods(cls.id, sub.id)} onChange={(e) => setBulkPeriods((current) => ({ ...current, [key]: Number(e.target.value) || 1 }))} aria-label={`Tiết ${sub.subject_name} lớp ${cls.class_code}`} className="w-10 rounded border border-slate-300 px-0.5 py-1 text-center text-[10px]" />}</div></td>; })}</tr>)}</tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              <div className="p-4 sm:px-6 border-t border-slate-200 bg-white flex flex-col sm:flex-row sm:items-center gap-3">
+                <input type="text" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Ghi chú chung (không bắt buộc)" className="flex-1 min-w-0 bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs" />
+                <div className="flex items-center justify-end gap-2">
+                  <button type="button" onClick={() => setIsModalOpen(false)} className="px-4 py-2 rounded-lg text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200">Hủy</button>
+                  <button type="submit" disabled={!bulkTeacherId || bulkSelectedSubjects.size === 0} className="px-5 py-2 rounded-lg text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed">Lưu {bulkSelectedSubjects.size} phân công</button>
+                </div>
+              </div>
+            </form>
+        </section>
+      )}
+
+      {/* Edit one assignment */}
+      {isModalOpen && editingAsg && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 animate-in fade-in">
-            <h3 className="text-base font-bold text-slate-900 mb-4">
-              {editingAsg ? 'CẬP NHẬT PHÂN CÔNG CHUYÊN MÔN' : 'THÊM PHÂN CÔNG MỚI'}
-            </h3>
+            <h3 className="text-base font-bold text-slate-900 mb-4">CẬP NHẬT PHÂN CÔNG CHUYÊN MÔN</h3>
             <form onSubmit={handleSave} className="space-y-3.5 text-xs">
               <div>
                 <label className="block font-bold text-slate-700 mb-1">Chọn Lớp học:</label>

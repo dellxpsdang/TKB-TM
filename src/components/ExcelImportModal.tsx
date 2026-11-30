@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Upload,
   FileSpreadsheet,
@@ -26,10 +26,20 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
   storage,
   onSuccess,
 }) => {
-  if (!isOpen) return null;
-
   const [isLoading, setIsLoading] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [preview, setPreview] = useState<ImportPreviewResult | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setPreview(null);
+      setSaveError(null);
+      setIsSaving(false);
+    }
+  }, [isOpen]);
+
+  if (!isOpen) return null;
 
   const typeLabels: Record<ImportPreviewResult['type'], string> = {
     TEACHERS: 'Danh sách Giáo viên',
@@ -44,6 +54,7 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
     if (!file) return;
 
     setIsLoading(true);
+    setSaveError(null);
     try {
       const result = await ExcelImportService.parseExcelFile(file, importType, storage);
       setPreview(result);
@@ -55,20 +66,34 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
     }
   };
 
-  const handleConfirmImport = () => {
+  const handleConfirmImport = async () => {
     if (!preview || preview.validRows.length === 0) return;
-    ExcelImportService.applyImport(preview, storage);
-    onSuccess();
-    onClose();
+    setIsSaving(true);
+    setSaveError(null);
+    try {
+      ExcelImportService.applyImport(preview, storage);
+      await storage.waitForPendingWrites();
+      const persistenceError = storage.getPersistenceError();
+      if (persistenceError) {
+        setSaveError(`Đã đọc được dữ liệu nhưng chưa đồng bộ lên cơ sở dữ liệu: ${persistenceError}`);
+        return;
+      }
+      onSuccess();
+      onClose();
+    } catch (err) {
+      setSaveError(`Không thể lưu dữ liệu import: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
       <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden">
         {/* Header */}
-        <div className="p-5 border-b border-slate-200 bg-slate-900 text-white flex items-center justify-between">
+        <div className="p-5 border-b border-blue-100 bg-gradient-to-r from-blue-50 to-sky-50 text-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <FileSpreadsheet className="w-5 h-5 text-emerald-400" />
+            <FileSpreadsheet className="w-5 h-5 text-emerald-700" />
             <h2 className="text-base font-bold">IMPORT EXCEL: {typeLabels[importType].toUpperCase()}</h2>
           </div>
           <button onClick={onClose} className="p-1 rounded text-slate-400 hover:text-white">
@@ -115,6 +140,11 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
           {/* Preview Panel */}
           {preview && (
             <div className="space-y-3 pt-2">
+              {preview.message && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-amber-900">
+                  <p className="font-semibold">{preview.message}</p>
+                </div>
+              )}
               <div className="flex items-center justify-between">
                 <span className="font-bold text-slate-900 text-sm">Kết quả kiểm tra dữ liệu file:</span>
                 <div className="flex items-center gap-2">
@@ -167,6 +197,16 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
               </div>
             </div>
           )}
+
+          {saveError && (
+            <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-red-900">
+              <p className="font-bold flex items-center gap-1.5">
+                <AlertTriangle className="h-4 w-4 text-red-600" />
+                Chưa đồng bộ dữ liệu
+              </p>
+              <p className="mt-1 text-[11px]">{saveError}</p>
+            </div>
+          )}
         </div>
 
         {/* Footer */}
@@ -176,11 +216,11 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
           </button>
           <button
             onClick={handleConfirmImport}
-            disabled={!preview || preview.validRows.length === 0}
+            disabled={!preview || preview.validRows.length === 0 || isSaving}
             className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl font-bold text-xs text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
           >
             <Check className="w-4 h-4" />
-            <span>Xác nhận Import ({preview ? preview.validRows.length : 0} mục)</span>
+            <span>{isSaving ? 'Đang đồng bộ...' : `Xác nhận Import (${preview ? preview.validRows.length : 0} mục)`}</span>
           </button>
         </div>
       </div>

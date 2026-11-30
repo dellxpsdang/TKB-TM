@@ -13,7 +13,8 @@ export interface TestResult {
 export class SchedulingTestSuite {
   public static runAllTests(): TestResult[] {
     const results: TestResult[] = [];
-    const storage = StorageService.getInstance();
+    const storage = StorageService.createIsolatedTestInstance();
+    storage.setUserRole('ADMIN');
     storage.resetToDefault();
     const engine = new SchedulingEngine(storage);
 
@@ -45,30 +46,19 @@ export class SchedulingTestSuite {
     }
     results.push({ id: 'test-1', name: 'Test 1: Không trùng giáo viên giữa các lớp', passed: test1Passed, message: test1Msg });
 
-    // Test 2: Hai lớp không được dùng cùng phòng chuyên dụng cùng tiết
-    let test2Passed = true;
-    let test2Msg = 'Không có phòng chuyên dụng nào bị trùng lịch.';
-    for (let i = 0; i < entries.length; i++) {
-      for (let j = i + 1; j < entries.length; j++) {
-        const a = entries[i];
-        const b = entries[j];
-        if (
-          a.room_id &&
-          b.room_id &&
-          a.room_id === b.room_id &&
-          a.day_of_week === b.day_of_week &&
-          a.session === b.session &&
-          a.period === b.period &&
-          (a.academic_week_pattern === 'EVERY' || b.academic_week_pattern === 'EVERY' || a.academic_week_pattern === b.academic_week_pattern)
-        ) {
-          test2Passed = false;
-          test2Msg = `Phát hiện trùng phòng ${a.room_id} tại ${a.day_of_week} Tiết ${a.period}`;
-          break;
-        }
-      }
-      if (!test2Passed) break;
-    }
-    results.push({ id: 'test-2', name: 'Test 2: Không trùng phòng chuyên dụng', passed: test2Passed, message: test2Msg });
+    // Test 2: Concurrent use of one room is allowed by scheduling policy.
+    const roomOverlapEntries: TimetableEntry[] = entries.length >= 2 ? [
+      { ...entries[0], id: 'room-overlap-a', class_id: 'room-test-class-a', teacher_id: 'room-test-teacher-a', room_id: 'room-test', day_of_week: 'MON', session: 'MORNING', period: 1 },
+      { ...entries[1], id: 'room-overlap-b', class_id: 'room-test-class-b', teacher_id: 'room-test-teacher-b', room_id: 'room-test', day_of_week: 'MON', session: 'MORNING', period: 1 },
+    ] : [];
+    const roomConflicts = engine.detectConflicts(roomOverlapEntries).filter((conflict) => conflict.code === 'ROOM_CLASH');
+    const test2Passed = roomConflicts.length === 0;
+    results.push({
+      id: 'test-2',
+      name: 'Test 2: Quá tải phòng không chặn lịch',
+      passed: test2Passed,
+      message: test2Passed ? 'Nhiều lớp có thể dùng cùng phòng cùng tiết.' : 'Phát hiện kiểm tra xung đột phòng còn được áp dụng.',
+    });
 
     // Test 3: Giáo viên nghỉ thứ 4 -> không được xếp thứ 4 (Thầy An nghỉ Thứ 4)
     const teacherAn = db.teachers.find((t) => t.teacher_code === 'GV01' || t.full_name.includes('An'));
@@ -96,8 +86,11 @@ export class SchedulingTestSuite {
     // Test 5: Không quá 2 tiết cùng môn trong một buổi
     let test5Passed = true;
     let test5Msg = 'Tất cả các môn đều không vượt quá 2 tiết/buổi.';
+    const hdtSubjectId = db.subjects.find((subject) => subject.subject_code === 'HDTN' || subject.id === 'sub-hdtn')?.id;
     const classSessionSubMap = new Map<string, number>();
     entries.forEach((e) => {
+      // HĐTN is intentionally scheduled as a three-period block in one session.
+      if (e.subject_id === hdtSubjectId) return;
       const key = `${e.class_id}_${e.day_of_week}_${e.session}_${e.subject_id}`;
       const count = (classSessionSubMap.get(key) || 0) + 1;
       classSessionSubMap.set(key, count);
@@ -170,16 +163,36 @@ export class SchedulingTestSuite {
     }
 
     // Test 10: Khóa tiết -> Xếp lại một phần không làm thay đổi tiết khóa
-    const lockedCountBefore = entries.filter((e) => e.locked).length;
+    const lockedBefore = entries.filter((e) => e.locked).map((entry) => [
+      entry.academic_week_pattern,
+      entry.class_id,
+      entry.teacher_id,
+      entry.subject_id,
+      entry.day_of_week,
+      entry.session,
+      entry.period,
+      entry.source,
+    ].join('|')).sort();
     engine.generateTimetable({ type: 'GRADE', targetId: 6 });
     const entriesAfter = storage.getTimetableEntries();
-    const lockedCountAfter = entriesAfter.filter((e) => e.locked).length;
-    const test10Passed = lockedCountAfter >= lockedCountBefore;
+    const lockedAfter = entriesAfter.filter((e) => e.locked).map((entry) => [
+      entry.academic_week_pattern,
+      entry.class_id,
+      entry.teacher_id,
+      entry.subject_id,
+      entry.day_of_week,
+      entry.session,
+      entry.period,
+      entry.source,
+    ].join('|')).sort();
+    const test10Passed = lockedBefore.length === lockedAfter.length && lockedBefore.every((item, index) => item === lockedAfter[index]);
     results.push({
       id: 'test-10',
       name: 'Test 10: Bảo toàn 100% tiết đã khóa khi xếp lại một phần',
       passed: test10Passed,
-      message: test10Passed ? `Toàn bộ ${lockedCountAfter} tiết khóa được bảo toàn tuyệt đối.` : 'Tiết bị khóa bị thay đổi khi xếp lại!',
+      message: test10Passed
+        ? `Toàn bộ ${lockedAfter.length} tiết khóa giữ nguyên lớp, giáo viên, môn và vị trí.`
+        : `Tiết khóa thay đổi: ${lockedBefore.length} mục trước khi xếp lại, ${lockedAfter.length} mục sau đó.`,
     });
 
     // Test 11: Giảm số ngày học cả ngày (Học sinh chỉ học chiều 1-2 ngày/tuần)

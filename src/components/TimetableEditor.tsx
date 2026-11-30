@@ -22,6 +22,7 @@ import {
   GitBranch,
 } from 'lucide-react';
 import { formatTeacherShortName, formatSubjectShortName, formatEntryCell } from '../utils/formatters';
+import { getConflictGuidance } from '../utils/conflictGuidance';
 import {
   TimetableEntry,
   DayOfWeek,
@@ -46,12 +47,14 @@ interface TimetableEditorProps {
   storage: StorageService;
   engine: SchedulingEngine;
   onOpenAutoScheduler: () => void;
+  readOnly?: boolean;
 }
 
 export const TimetableEditor: React.FC<TimetableEditorProps> = ({
   storage,
   engine,
   onOpenAutoScheduler,
+  readOnly = false,
 }) => {
   const [db, setDb] = useState(() => storage.getDB());
 
@@ -161,6 +164,7 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
   // Toggle lock
   const handleToggleLock = (e: React.MouseEvent, entryId: string) => {
     e.stopPropagation();
+    if (readOnly) return;
     storage.toggleEntryLock(entryId);
   };
 
@@ -171,6 +175,7 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
     targetSession: SessionType,
     targetPeriod: number
   ) => {
+    if (readOnly) return;
     // Check if dropping on the exact same slot
     if (
       entryToMove.day_of_week === targetDay &&
@@ -232,6 +237,10 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
 
   // Drag Handlers
   const handleDragStart = (e: React.DragEvent, entry: TimetableEntry) => {
+    if (readOnly) {
+      e.preventDefault();
+      return;
+    }
     if (entry.locked) {
       e.preventDefault();
       setValidationError('Tiết học đang bị KHÓA 🔒. Vui lòng mở khóa trước khi kéo thả!');
@@ -254,6 +263,7 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
     targetPeriod: number
   ) => {
     e.preventDefault();
+    if (readOnly) return;
     if (!draggedEntry) return;
     executeMove(draggedEntry, targetDay, targetSession, targetPeriod);
   };
@@ -265,6 +275,7 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
     period: number,
     existingEntry?: TimetableEntry
   ) => {
+    if (readOnly) return;
     if (selectedEntryForMove) {
       // User tapped a slot while having an entry selected -> execute move!
       executeMove(selectedEntryForMove, day, session, period);
@@ -330,11 +341,11 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
   return (
     <div className="space-y-4 sm:space-y-6">
       {/* Week Navigation & Schedule Version Selector Banner */}
-      <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-blue-950 text-white rounded-2xl p-4 shadow-sm border border-indigo-900/40 space-y-3">
+      <div className="bg-gradient-to-r from-slate-50 via-indigo-50 to-blue-50 text-slate-800 rounded-2xl p-4 shadow-sm border border-indigo-100 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-indigo-500/20 flex items-center justify-center border border-indigo-400/30 shrink-0">
-              <CalendarDays className="w-5 h-5 text-indigo-300" />
+            <div className="w-10 h-10 rounded-xl bg-indigo-100 flex items-center justify-center border border-indigo-200 shrink-0">
+              <CalendarDays className="w-5 h-5 text-indigo-700" />
             </div>
             <div>
               <div className="flex items-center gap-2">
@@ -344,19 +355,19 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
                 }`}>
                   {currentWeek?.week_pattern === 'EVEN' ? 'Tuần Chẵn (có Tin học 2 tiết)' : 'Tuần Lẻ (nghỉ Tin học)'}
                 </span>
-                <span className="text-xs text-indigo-200">
+                <span className="text-xs text-indigo-700">
                   ({currentWeek?.start_date} ➔ {currentWeek?.end_date})
                 </span>
               </div>
-              <p className="text-[11px] text-slate-300 mt-0.5">
-                Phiên bản áp dụng cho tuần này: <strong className="text-white">{activeVersionForWeek?.version_name || 'TKB Mặc định'}</strong> ({activeVersionForWeek?.version_code})
+              <p className="text-[11px] text-slate-600 mt-0.5">
+                Phiên bản áp dụng cho tuần này: <strong className="text-slate-800">{activeVersionForWeek?.version_name || 'TKB Mặc định'}</strong> ({activeVersionForWeek?.version_code})
                 {activeVersionForWeek?.apply_from_week && ` • Áp dụng Tuần ${activeVersionForWeek.apply_from_week} - ${activeVersionForWeek.apply_to_week}`}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            <button
+            {!readOnly && <button
               onClick={() => {
                 setTargetVersionId(activeVersionForWeek?.id || versions[0]?.id || '');
                 setApplyRangeToWeek(18);
@@ -368,7 +379,7 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
             >
               <GitBranch className="w-3.5 h-3.5" />
               <span>Đổi TKB / Tạo đợt mới từ tuần này</span>
-            </button>
+            </button>}
           </div>
         </div>
 
@@ -384,7 +395,7 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer flex flex-col items-center ${
                   isSelected
                     ? 'bg-blue-600 text-white shadow-md ring-2 ring-blue-300 font-black'
-                    : 'bg-white/10 hover:bg-white/20 text-slate-200 border border-white/10'
+                    : 'bg-white/80 hover:bg-white text-slate-700 border border-slate-200'
                 }`}
               >
                 <span>Tuần {w.week_number}</span>
@@ -518,13 +529,13 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
             <span>In TKB</span>
           </button>
 
-          <button
+          {!readOnly && <button
             onClick={onOpenAutoScheduler}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-sm transition-colors cursor-pointer"
           >
             <Sparkles className="w-4 h-4" />
             <span>Xếp lại lớp này</span>
-          </button>
+          </button>}
         </div>
       </div>
 
@@ -606,7 +617,11 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
               </div>
               <div className="flex flex-wrap gap-1.5 pt-1">
                 {classConflicts.map((c, i) => (
+                  (() => {
+                    const guidance = getConflictGuidance(c);
+                    return (
                   <button
+                    disabled={readOnly}
                     key={`class-conflict-${c.id || 'c'}-${i}`}
                     type="button"
                     onClick={() => {
@@ -622,21 +637,27 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
                     }}
                     className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white hover:bg-red-100 border-2 border-red-300 text-red-900 font-bold rounded-lg text-xs shadow-2xs cursor-pointer hover:scale-102 transition-all text-left"
                   >
-                    <span>• {c.message}</span>
+                    <span className="flex flex-col gap-1 flex-1">
+                      <span>• {c.message}</span>
+                      <span className="font-medium text-[11px] text-slate-700"><strong>Vì sao:</strong> {guidance.reason}</span>
+                      <span className="font-medium text-[11px] text-blue-800"><strong>Đề xuất:</strong> {guidance.suggestion}</span>
+                    </span>
                     <span className="text-[10px] bg-red-600 text-white px-1.5 py-0.2 rounded font-extrabold">
                       Sửa ngay ➔
                     </span>
                   </button>
+                    );
+                  })()
                 ))}
               </div>
             </div>
           </div>
-          <button
+          {!readOnly && <button
             onClick={onOpenAutoScheduler}
             className="px-3.5 py-2 bg-red-600 hover:bg-red-700 text-white font-bold text-xs rounded-xl shadow-md cursor-pointer shrink-0 transition-transform hover:scale-105"
           >
             ⚡ Xếp lại tự động
-          </button>
+          </button>}
         </div>
       )}
 
@@ -725,7 +746,6 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
                         const rm = entry && entry.room_id ? rooms.find((r) => r.id === entry.room_id) : null;
                         const isSelectedForMove = selectedEntryForMove?.id === entry?.id;
                         const isFlag = day === 'MON' && periodNum === 1;
-                        const isHome = day === 'FRI' && periodNum === 5;
                         const cellConflicts = classConflictMap.get(`${day}_MORNING_${periodNum}`) || [];
                         const hasConflict = cellConflicts.length > 0;
 
@@ -743,7 +763,7 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
                           >
                             {entry ? (
                               <div
-                                draggable={!entry.locked}
+                                draggable={!readOnly && !entry.locked}
                                 onDragStart={(e) => handleDragStart(e, entry)}
                                 className={`h-full w-full p-1.5 sm:p-2 rounded-xl border flex flex-col justify-between shadow-2xs transition-all select-none ${
                                   hasConflict
@@ -762,11 +782,11 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
                                 <div className="flex items-start justify-between gap-1">
                                   <span
                                     className="font-extrabold text-[11px] sm:text-xs truncate"
-                                    style={{ color: isFlag ? '#DC2626' : isHome ? '#4F46E5' : sub?.color || '#0F172A' }}
+                                    style={{ color: isFlag ? '#DC2626' : sub?.color || '#0F172A' }}
                                   >
-                                    {isFlag ? '🚩 Chào cờ' : isHome ? '👥 SHL' : sub?.subject_name}
+                                    {isFlag ? '🚩 Chào cờ' : sub?.subject_name}
                                   </span>
-                                  <button
+                                  {!readOnly && <button
                                     onClick={(e) => handleToggleLock(e, entry.id)}
                                     title={entry.locked ? 'Tiết đang khóa (Bấm để mở)' : 'Bấm để khóa tiết'}
                                     className={`p-1 -mr-1 -mt-1 rounded-md transition-colors cursor-pointer ${
@@ -776,12 +796,12 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
                                     }`}
                                   >
                                     {entry.locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
-                                  </button>
+                                  </button>}
                                 </div>
 
                                 <div className="flex items-center justify-between text-[10px] sm:text-[11px] text-slate-600 mt-0.5">
                                   <span className="font-bold truncate text-slate-700">
-                                    {isHome ? `GVCN: ${formatTeacherShortName(tch?.full_name)}` : isFlag ? 'Toàn trường' : formatTeacherShortName(tch?.full_name) || tch?.full_name}
+                                    {isFlag ? 'Toàn trường' : formatTeacherShortName(tch?.full_name) || tch?.full_name}
                                   </span>
                                   {rm && rm.is_specialized && (
                                     <span className="px-1 py-0.2 rounded text-[9px] font-bold bg-amber-100 text-amber-800 shrink-0">
@@ -807,6 +827,7 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
 
                                   {hasConflict && (
                                     <button
+                                      disabled={readOnly}
                                       type="button"
                                       onClick={(e) => {
                                         e.stopPropagation();
@@ -896,7 +917,7 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
                           >
                             {entry ? (
                               <div
-                                draggable={!entry.locked}
+                                draggable={!readOnly && !entry.locked}
                                 onDragStart={(e) => handleDragStart(e, entry)}
                                 className={`h-full w-full p-1.5 sm:p-2 rounded-xl border flex flex-col justify-between shadow-2xs transition-all select-none ${
                                   hasConflict
@@ -919,7 +940,7 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
                                   >
                                     {sub?.subject_name}
                                   </span>
-                                  <button
+                                  {!readOnly && <button
                                     onClick={(e) => handleToggleLock(e, entry.id)}
                                     title={entry.locked ? 'Tiết đang khóa (Bấm để mở)' : 'Bấm để khóa tiết'}
                                     className={`p-1 -mr-1 -mt-1 rounded-md transition-colors cursor-pointer ${
@@ -929,7 +950,7 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
                                     }`}
                                   >
                                     {entry.locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
-                                  </button>
+                                  </button>}
                                 </div>
 
                                 <div className="flex items-center justify-between text-[10px] sm:text-[11px] text-slate-600 mt-0.5">
@@ -960,6 +981,7 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
 
                                   {hasConflict && (
                                     <button
+                                      disabled={readOnly}
                                       type="button"
                                       onClick={(e) => {
                                         e.stopPropagation();
@@ -1009,7 +1031,7 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
       </div>
 
       {/* MODAL: ĐỔI PHIÊN BẢN TKB / TẠO ĐỢT MỚI KHI THAY ĐỔI PCCM */}
-      {isVersionModalOpen && (
+      {!readOnly && isVersionModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95">
             <div className="flex items-center gap-3 text-indigo-600 mb-4">
@@ -1153,7 +1175,7 @@ export const TimetableEditor: React.FC<TimetableEditorProps> = ({
       )}
 
       {/* Conflict Quick Fix Modal */}
-      {quickFixState.isOpen && (
+      {!readOnly && quickFixState.isOpen && (
         <ConflictQuickFixModal
           key={`quickfix-editor-${quickFixState.classId || ''}-${quickFixState.teacherId || ''}-${quickFixState.day || ''}-${quickFixState.session || ''}-${quickFixState.period || 0}-${quickFixState.entry?.id || ''}-${quickFixState.conflict?.id || ''}`}
           isOpen={quickFixState.isOpen}

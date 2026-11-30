@@ -2,6 +2,7 @@ import {
   DiagnosticItem,
   DayOfWeek,
   DAYS_OF_WEEK,
+  DAY_NAMES,
 } from '../types';
 import { StorageService } from '../db/storage';
 
@@ -18,6 +19,10 @@ export class DiagnosticService {
     const requirements = db.teachingRequirements;
     const teacherAvail = db.teacherAvailability;
     const fixedPeriods = db.fixedPeriods;
+    const activeVersion = db.timetableVersions.find((version) => version.is_active) || db.timetableVersions[0];
+    const activeEntries = activeVersion
+      ? db.timetableEntries.filter((entry) => entry.version_id === activeVersion.id)
+      : [];
 
     // 1. Kiểm tra lớp học
     if (classes.length === 0) {
@@ -90,16 +95,33 @@ export class DiagnosticService {
     // 4. Kiểm tra tải của từng giáo viên và lịch rảnh
     teachers.forEach((tch) => {
       const tchAssignments = assignments.filter((a) => a.teacher_id === tch.id);
-      const totalTeachingPeriods = tchAssignments.reduce((sum, a) => sum + a.periods_per_week, 0);
+      const cycleLoads = { ODD: 0, EVEN: 0 };
+      tchAssignments.forEach((assignment) => {
+        const requirement = requirements.find((item) => item.assignment_id === assignment.id);
+        const classItem = classes.find((item) => item.id === assignment.class_id);
+        const subject = subjects.find((item) => item.id === assignment.subject_id);
+        const periods = requirement?.periods_per_cycle ?? assignment.periods_per_week;
+        let pattern = requirement?.week_pattern ?? 'EVERY_WEEK';
+        // Match SchedulingEngine: TIN for grades 6/9 is odd-week and grades 7/8 even-week
+        // when the requirement has not explicitly selected a cycle.
+        if (pattern === 'EVERY_WEEK' && (subject?.subject_code?.toUpperCase() === 'TIN' || subject?.subject_name.toLowerCase().includes('tin'))) {
+          pattern = classItem?.grade === 6 || classItem?.grade === 9 ? 'ODD_WEEK' : 'EVEN_WEEK';
+        }
+        if (pattern !== 'EVEN_WEEK') cycleLoads.ODD += periods;
+        if (pattern !== 'ODD_WEEK') cycleLoads.EVEN += periods;
+      });
+      const totalTeachingPeriods = Math.max(cycleLoads.ODD, cycleLoads.EVEN);
+      const overloadedCycles = (['ODD', 'EVEN'] as const).filter((cycle) => cycleLoads[cycle] > tch.max_periods_per_week);
 
       // Check max periods per week
-      if (totalTeachingPeriods > tch.max_periods_per_week) {
+      if (overloadedCycles.length > 0) {
+        const cycleDescription = overloadedCycles.map((cycle) => `tuần ${cycle === 'ODD' ? 'lẻ' : 'chẵn'} ${cycleLoads[cycle]}/${tch.max_periods_per_week}`).join(', ');
         items.push({
           id: `err-tch-overload-${tch.id}`,
           level: 'ERROR',
           category: 'Giáo viên',
-          title: `Giáo viên ${tch.full_name} bị quá tải (${totalTeachingPeriods}/${tch.max_periods_per_week} tiết/tuần)`,
-          description: `Tổng số tiết được phân công (${totalTeachingPeriods} tiết) vượt quá giới hạn tối đa (${tch.max_periods_per_week} tiết/tuần).`,
+          title: `Giáo viên ${tch.full_name} bị quá tải (${cycleDescription} tiết)`,
+          description: `Tải phân công theo chu kỳ: tuần lẻ ${cycleLoads.ODD} tiết, tuần chẵn ${cycleLoads.EVEN} tiết; giới hạn ${tch.max_periods_per_week} tiết/tuần.`,
           affectedEntity: { type: 'TEACHER', id: tch.id, name: tch.full_name },
           suggestedAction: 'Chuyển bớt lớp cho giáo viên khác hoặc tăng hạn mức tiết của giáo viên.',
         });
@@ -124,13 +146,14 @@ export class DiagnosticService {
       });
 
       const totalAvailableSlots = availableMorningSlots + availableAfternoonSlots;
-      if (totalTeachingPeriods > totalAvailableSlots) {
+      const unavailableCycles = (['ODD', 'EVEN'] as const).filter((cycle) => cycleLoads[cycle] > totalAvailableSlots);
+      if (unavailableCycles.length > 0) {
         items.push({
           id: `err-tch-no-time-${tch.id}`,
           level: 'ERROR',
           category: 'Lịch giáo viên',
-          title: `Giáo viên ${tch.full_name} không đủ thời gian rảnh để dạy (${totalTeachingPeriods} tiết cần dạy > ${totalAvailableSlots} slot rảnh)`,
-          description: `Giáo viên nghỉ quá nhiều buổi so với số tiết phân công.`,
+          title: `Giáo viên ${tch.full_name} không đủ thời gian rảnh để dạy`,
+          description: `Tải tuần lẻ/chẵn lần lượt là ${cycleLoads.ODD}/${cycleLoads.EVEN} tiết; mỗi chu kỳ có ${totalAvailableSlots} slot sau khi trừ các buổi báo bận.`,
           affectedEntity: { type: 'TEACHER', id: tch.id, name: tch.full_name },
           suggestedAction: 'Mở thêm buổi dạy cho giáo viên tại mục Lịch giáo viên.',
         });
@@ -138,15 +161,27 @@ export class DiagnosticService {
 
       // Check if teacher has at least 1 day off per week
       const hasAllDayOff = unavailableDaysOrSessions.some((ta) => ta.session === 'ALL_DAY');
-      if (!hasAllDayOff && totalTeachingPeriods > 0 && totalTeachingPeriods <= 20 && settings.school_days.length >= 5) {
+      const teacherEntries = activeEntries.filter((entry) => entry.teacher_id === tch.id);
+      const fixedFreeDays = settings.school_days.filter((day) =>
+        (['ODD', 'EVEN'] as const).every((week) => !teacherEntries.some((entry) =>
+          entry.day_of_week === day &&
+          (entry.academic_week_pattern === 'EVERY' || entry.academic_week_pattern === week)
+        ))
+      );
+      const hasSchedule = teacherEntries.length > 0;
+      if (!hasAllDayOff && totalTeachingPeriods > 0 && totalTeachingPeriods <= 20 && settings.school_days.length >= 5 && (!hasSchedule || fixedFreeDays.length > 0)) {
         items.push({
           id: `warn-tch-no-dayoff-${tch.id}`,
           level: 'WARNING',
           category: 'Ngày nghỉ giáo viên',
-          title: `Giáo viên ${tch.full_name} chưa có ngày nghỉ trong tuần (${totalTeachingPeriods} tiết)`,
-          description: `Định mức ${totalTeachingPeriods} tiết/tuần hoàn toàn đủ điều kiện để nghỉ ít nhất 1 ngày chuyên môn.`,
+          title: `Giáo viên ${tch.full_name} chưa có ngày nghỉ trong tuần (tối đa ${totalTeachingPeriods} tiết/tuần)`,
+          description: hasSchedule
+            ? `Có thể chọn ngày nghỉ cố định ${fixedFreeDays.map((day) => DAY_NAMES[day]).join(', ')} vì các ngày này đang trống ở cả tuần lẻ và tuần chẵn.`
+            : `Chưa có TKB áp dụng để đối chiếu ngày trống. Tải tuần lẻ/chẵn là ${cycleLoads.ODD}/${cycleLoads.EVEN} tiết; con số tải không tự động bảo đảm có thể nghỉ một ngày cố định.`,
           affectedEntity: { type: 'TEACHER', id: tch.id, name: tch.full_name },
-          suggestedAction: 'Dùng tính năng "⚡ Tự động đề xuất ngày nghỉ" tại mục Lịch giáo viên.',
+          suggestedAction: hasSchedule
+            ? 'Mở lịch nghỉ của đúng giáo viên để cân nhắc một trong các ngày trống.'
+            : 'Mở lịch nghỉ của đúng giáo viên để kiểm tra; không áp dụng nghỉ cố định nếu lịch chẵn/lẻ cần giáo viên dạy cả tuần.',
         });
       }
     });

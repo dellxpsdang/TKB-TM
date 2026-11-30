@@ -415,17 +415,6 @@ export const initialFixedPeriods: FixedPeriod[] = [
     locked: true,
     notes: 'Chào cờ đầu tuần toàn trường',
   },
-  // Tiết 5 Thứ 6: Sinh hoạt lớp (Khóa cứng)
-  {
-    id: 'fix-homeroom',
-    day_of_week: 'FRI',
-    session: 'MORNING',
-    period: 5,
-    subject_id: 'sub-shl',
-    type: 'HOMEROOM',
-    locked: true,
-    notes: 'Sinh hoạt lớp cuối tuần',
-  },
 ];
 
 // Helper to generate full curriculum assignments for all 16 classes with 32 teachers
@@ -549,7 +538,7 @@ export const initialSchedulingConfig: SchedulingConfig = {
   max_iterations: 50000,
   timeout_ms: 15000,
   four_period_morning_days: ['TUE', 'THU'],
-  enforce_uniform_four_period_days: true,
+  enforce_uniform_four_period_days: false,
 };
 
 export const initialCrossSessionPairings: import('../types').CrossSessionPairing[] = [
@@ -561,7 +550,7 @@ export const initialCrossSessionPairings: import('../types').CrossSessionPairing
     priority_order: 1,
     consecutive: true,
     active: true,
-    notes: 'Ghép Tin học và Thể dục vào cùng một buổi chéo để học sinh chỉ cần đi học 1 buổi chéo duy nhất (tiết 1,2 Tin học, tiết 3,4 Thể dục hoặc ngược lại), hạn chế tối đa việc đi lại chéo buổi nhiều lần.',
+    notes: 'Tin học học 2 tiết luân phiên tuần chẵn/lẻ; GDTC học 2 tiết mọi tuần. Khi có Tin, Tin và GDTC xếp liền nhau trong cùng buổi chiều, thứ tự linh hoạt và có thể đổi giữa các lớp. Tuần nghỉ Tin học vẫn giữ nguyên lịch GDTC.',
   },
   {
     id: 'pairing-cn-nt',

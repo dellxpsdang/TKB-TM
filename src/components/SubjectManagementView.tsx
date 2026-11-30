@@ -304,22 +304,22 @@ export const SubjectManagementView: React.FC<SubjectManagementViewProps> = ({ st
   return (
     <div className="space-y-4 sm:space-y-6">
       {/* Educational Standard Notice */}
-      <div className="bg-gradient-to-r from-blue-900 via-indigo-900 to-slate-900 text-white rounded-2xl p-4 sm:p-5 shadow-sm border border-blue-800">
+      <div className="bg-gradient-to-r from-blue-50 via-sky-50 to-indigo-50 text-slate-800 rounded-2xl p-4 sm:p-5 shadow-sm border border-blue-100">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-xl bg-blue-500/30 flex items-center justify-center border border-blue-400/30 shrink-0">
-              <Award className="w-5 h-5 text-amber-300" />
+            <div className="w-10 h-10 rounded-xl bg-blue-100 flex items-center justify-center border border-blue-200 shrink-0">
+              <Award className="w-5 h-5 text-amber-600" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-amber-400/20 text-amber-300 border border-amber-300/30">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-white/80 text-amber-700 border border-amber-200">
                   Chuẩn GDPT 2018
                 </span>
                 <h2 className="text-base sm:text-lg font-black tracking-tight">
                   QUẢN LÝ MÔN HỌC & CẤU HÌNH PHÂN PHỐI CHƯƠNG TRÌNH (PPCT)
                 </h2>
               </div>
-              <p className="text-xs text-blue-200 mt-1 leading-relaxed">
+              <p className="text-xs text-slate-600 mt-1 leading-relaxed">
                 📌 Quản lý toàn diện môn học: Thêm môn học mới, chọn xóa nhiều môn đồng bộ tức thì, cấu hình số tiết từng khối và khóa cứng buổi sáng / chiều.
               </p>
             </div>
@@ -721,20 +721,20 @@ export const SubjectManagementView: React.FC<SubjectManagementViewProps> = ({ st
                   })}
                 </tbody>
                 <tfoot>
-                  <tr className="bg-slate-900 text-white font-black border-t-2 border-slate-900">
+                  <tr className="bg-slate-100 text-slate-800 font-black border-t-2 border-slate-200">
                     <td colSpan={5} className="p-3.5 text-right uppercase tracking-wider text-xs">
                       TỔNG SỐ TIẾT / TUẦN THEO KHỐI:
                     </td>
-                    <td className="p-3.5 text-center text-sm text-amber-300 font-black bg-slate-800">
+                    <td className="p-3.5 text-center text-sm text-amber-800 font-black bg-amber-50">
                       {gradeTotals[6]} tiết
                     </td>
-                    <td className="p-3.5 text-center text-sm text-amber-300 font-black bg-slate-800">
+                    <td className="p-3.5 text-center text-sm text-amber-800 font-black bg-amber-50">
                       {gradeTotals[7]} tiết
                     </td>
-                    <td className="p-3.5 text-center text-sm text-amber-300 font-black bg-slate-800">
+                    <td className="p-3.5 text-center text-sm text-amber-800 font-black bg-amber-50">
                       {gradeTotals[8]} tiết
                     </td>
-                    <td className="p-3.5 text-center text-sm text-amber-300 font-black bg-slate-800">
+                    <td className="p-3.5 text-center text-sm text-amber-800 font-black bg-amber-50">
                       {gradeTotals[9]} tiết
                     </td>
                     <td className="p-3.5 text-right">

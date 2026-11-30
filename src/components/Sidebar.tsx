@@ -146,16 +146,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   const sidebarContent = (
-    <div className="flex flex-col h-full bg-slate-900 text-slate-300 w-72 sm:w-64 border-r border-slate-800">
+    <div className="flex flex-col h-full bg-blue-50 text-slate-700 w-72 sm:w-64 border-r border-blue-100">
       {/* Mobile Header with close button */}
-      <div className="lg:hidden p-4 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
+      <div className="lg:hidden p-4 border-b border-blue-100 flex items-center justify-between bg-blue-100/80">
         <div className="flex items-center gap-2">
-          <School className="w-5 h-5 text-blue-400" />
-          <span className="font-bold text-white text-sm">Danh mục Chức năng</span>
+          <School className="w-5 h-5 text-blue-700" />
+          <span className="font-bold text-blue-950 text-sm">Danh mục Chức năng</span>
         </div>
         <button
           onClick={onCloseMobile}
-          className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors"
+          className="p-1.5 text-blue-700 hover:text-blue-950 rounded-lg hover:bg-blue-200 transition-colors"
           aria-label="Đóng menu"
         >
           <X className="w-5 h-5" />
@@ -166,7 +166,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="flex-1 py-4 px-3 space-y-6 overflow-y-auto">
         {menuSections.map((section, sIdx) => {
           const filteredItems = section.items.filter((item) => {
-            if (currentRole === 'VIEWER' && (item.adminOnly || item.hideForViewer)) return false;
+            if (currentRole === 'VIEWER') {
+              return ['master_timetable', 'class_timetable', 'teacher_timetable', 'diagnostics'].includes(item.id);
+            }
             if (currentRole === 'TEACHER' && item.adminOnly) return false;
             return true;
           });
@@ -175,7 +177,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
           return (
             <div key={sIdx} className="space-y-1">
-              <h3 className="px-3 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+              <h3 className="px-3 text-[11px] font-bold uppercase tracking-wider text-blue-700">
                 {section.title}
               </h3>
               <div className="mt-1 space-y-0.5">
@@ -190,8 +192,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         isActive
                           ? item.highlight
                             ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-md shadow-blue-500/25'
-                            : 'bg-blue-600/20 text-blue-400 border border-blue-500/30'
-                          : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                            : 'bg-blue-100 text-blue-900 border border-blue-200'
+                          : 'text-slate-700 hover:bg-blue-100 hover:text-blue-950'
                       }`}
                     >
                       <div className="flex items-center gap-2.5 truncate">
@@ -200,8 +202,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             isActive
                               ? item.highlight
                                 ? 'text-white'
-                                : 'text-blue-400'
-                              : 'text-slate-400'
+                                : 'text-blue-700'
+                              : 'text-blue-500'
                           }`}
                         />
                         <span className="truncate">{item.label}</span>
@@ -224,7 +226,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       {/* Footer Info */}
-      <div className="p-3 border-t border-slate-800 bg-slate-950/40 text-[11px] text-slate-400">
+      <div className="p-3 border-t border-blue-100 bg-blue-100/70 text-[11px] text-blue-700">
         <div className="flex items-center justify-between">
           <span>THCS Scheduling v1.0</span>
           <span className="inline-block w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
@@ -244,7 +246,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {isMobileOpen && (
         <div className="lg:hidden fixed inset-0 z-50 flex">
           <div
-            className="fixed inset-0 bg-slate-950/70 backdrop-blur-xs transition-opacity"
+            className="fixed inset-0 bg-slate-950/50 backdrop-blur-xs transition-opacity"
             onClick={onCloseMobile}
           />
           <div className="relative z-10 flex h-full shadow-2xl animate-in slide-in-from-left duration-200">

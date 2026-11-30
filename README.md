@@ -1,31 +1,32 @@
 # HỆ THỐNG QUẢN LÝ VÀ XẾP THỜI KHÓA BIỂU TRƯỜNG THCS
 
-Ứng dụng web chuyên sâu quản lý và tự động xếp thời khóa biểu trường THCS theo chuẩn chương trình GDPT 2018 của Bộ Giáo dục & Đào tạo.
+Ứng dụng web quản lý dữ liệu trường THCS và hỗ trợ tạo, chỉnh sửa, kiểm tra thời khóa biểu. Các quy tắc GDPT và quy tắc riêng của trường cần được cấu hình, đối chiếu và xác nhận trên kết quả thực tế.
 
 ---
 
 ## 1. TÍNH NĂNG CHÍNH
 
-- **Tự động xếp TKB thông minh (Constraint Satisfaction Problem - CSP)**:
-  - Backtracking có định hướng (MRV + LCV + Forward Checking + Arc Consistency).
-  - Tối ưu hóa đa mục tiêu (Objective Function Soft Constraints): Giảm tối đa số ngày học cả ngày, gom môn chiều (Tin học, GDTC, HĐTN), giảm tiết trống giáo viên.
-  - Hạn mức tiết chiều tối thiểu (`minimum_afternoon_periods`).
-- **Xử lý trọn vẹn đặc thù THCS**:
-  - Tuần Chẵn / Lẻ (ODD/EVEN): Môn 1 tiết/tuần dạy 2 tiết liên tiếp vào tuần Chẵn (ví dụ Tin học tại phòng máy).
-  - Tiết đôi liên tiếp (Toán, Văn, KHTN $\ge 4$ tiết/tuần).
-  - Phòng bộ môn chuyên dụng (Phòng máy PM01/PM02, Sân GDTC, Lab KHTN) với kiểm tra chống trùng 3 chiều (Teacher - Class - Room).
-  - Tiết cố định & Khóa cứng (Chào cờ T2 Tiết 1, Sinh hoạt lớp T6 Tiết 5, hoặc khóa chủ động).
-- **Chỉnh sửa kéo thả trực quan & Kiểm tra xung đột thời gian thực**:
-  - Di chuyển tiết học bằng kéo thả.
-  - Báo lỗi chi tiết nguyên nhân nếu vi phạm ràng buộc cứng (Trùng GV, Trùng phòng, Trùng lớp, GV nghỉ, sai buổi quy định).
+- **Tự động xếp TKB**:
+  - Luồng xếp tự động chính dùng Python OR-Tools CP-SAT: tìm khung buổi sáng trước, sau đó tối ưu cả tuần; pha tối ưu được phép đổi lại các tiết sáng.
+  - Ràng buộc cứng được mô hình hóa để giữ đủ phân công, không trùng lớp/giáo viên, theo buổi, lịch nghỉ và các tiết cố định được hỗ trợ. Phòng đúng loại vẫn được chọn cho môn yêu cầu, nhưng công suất và lịch dùng chung phòng không giới hạn việc xếp. Nếu không có lịch đủ tiết, hệ thống chạy chẩn đoán gần đủ và nêu tiết thiếu cùng gợi ý.
+  - Kết quả `OPTIMAL` nghĩa là tối ưu theo mục tiêu mềm đã cấu hình; `FEASIBLE` nghĩa là lịch hợp lệ nhưng chưa chứng minh tối ưu. Nếu đầu vào mâu thuẫn, không thể cam kết lịch đủ 100%.
+  - Có một GeneticEngine riêng dùng thuật toán di truyền.
+  - Engine xét các quy tắc buổi học, lịch nghỉ, tiết khóa/cố định, phòng, tuần chẵn/lẻ và một số mục tiêu sư phạm; có thể trả về tiết chưa xếp hoặc xung đột để người dùng xem xét.
+- **Hỗ trợ một số đặc thù thời khóa biểu THCS**:
+  - Có kiểu tuần chẵn/lẻ, tiết đôi và các quy tắc môn học chuyên biệt trong luồng xếp lịch.
+  - Có cấu hình phòng, buổi học, tiết cố định và tiết khóa.
+  - Phạm vi áp dụng tùy dữ liệu và luồng engine; xem `SCHEDULING_RULES.md` để biết đây là đặc tả, không phải cam kết mọi ràng buộc đã được thực thi.
+- **Chỉnh sửa và kiểm tra thời khóa biểu**:
+  - Di chuyển tiết trong giao diện và kiểm tra một số quy tắc trước khi áp dụng.
+  - Có trang phát hiện xung đột. Bộ kiểm tra bao phủ một phần quy tắc và có ngoại lệ cho một số không gian dùng chung.
 - **Xếp lại một phần (Partial Rescheduling)**:
-  - Cho phép xếp lại riêng Khối, riêng Lớp hoặc riêng Giáo viên mà vẫn bảo toàn 100% các tiết đã khóa.
+  - Có thể chọn khối, lớp hoặc giáo viên; giữ các tiết đã khóa/cố định và các tiết ngoài phạm vi xếp lại.
 - **Quản lý phiên bản TKB**:
   - Lưu phiên bản, so sánh điểm số chất lượng, khôi phục và nhân bản.
-- **Bộ 12 Test Cases tự động**:
-  - Kiểm thử toàn diện 12 ràng buộc cốt lõi theo đúng yêu cầu đề bài.
+- **Bộ kiểm tra trong giao diện**:
+  - Có các tình huống kiểm tra quy tắc xếp lịch. Bộ này gọi `resetToDefault()` trước khi chạy, nên chỉ sử dụng trong môi trường dữ liệu thử nghiệm.
 - **Import / Export**:
-  - Xuất Excel 4 Sheet (Toàn trường, Giáo viên, Môn học, Phòng học).
+  - Xuất các dạng thời khóa biểu Excel theo chức năng xuất được chọn (toàn trường, giáo viên, môn học/phòng hoặc theo lớp/giáo viên).
   - Import danh sách Giáo viên, Lớp học, Môn học, Phân công chuyên môn từ Excel kèm Preview và kiểm tra lỗi.
 
 ---
@@ -33,8 +34,9 @@
 ## 2. HƯỚNG DẪN CÀI ĐẶT & CHẠY LOCAL
 
 ### Yêu cầu môi trường
-- Node.js >= 18.0.0
-- npm hoặc yarn
+- Node.js tương thích với phiên bản Vite trong `package.json`.
+- npm, yarn hoặc Bun.
+- Python 3.10+ (dịch vụ CP-SAT riêng).
 
 ### Cài đặt dependencies
 ```bash
@@ -42,10 +44,20 @@ npm install
 ```
 
 ### Chạy môi trường Development
+Cài OR-Tools vào môi trường Python riêng của dự án một lần:
+
+```bash
+npm run solver:install
+```
+
+Lệnh phát triển bên dưới tự khởi chạy giao diện Vite và dịch vụ CP-SAT cùng lúc:
+
 ```bash
 npm run dev
 ```
 Truy cập tại: `http://localhost:3000`
+
+Giữ cửa sổ terminal chạy `npm run dev` mở trong khi dùng ứng dụng. Nếu cần chỉ chạy giao diện để phát triển, dùng `npm run dev:web`; chức năng xếp CP-SAT cần dịch vụ Python đang chạy ở cổng 8010.
 
 ### Build Production
 ```bash
@@ -55,6 +67,15 @@ npm run build
 ---
 
 ## 3. CÁC TÀI LIỆU THIẾT KẾ KÈM THEO
-- `ARCHITECTURE.md`: Kiến trúc phân tầng và nguyên lý hoạt động của hệ thống.
-- `DATABASE_DESIGN.md`: Sơ đồ ERD, danh sách bảng, khóa chính, khóa ngoại và indexes.
-- `SCHEDULING_RULES.md`: 14 Ràng buộc cứng (Hard Constraints) & 9 Ràng buộc mềm (Soft Constraints).
+- `ARCHITECTURE.md`: Kiến trúc đang có và các giới hạn đã biết.
+- `DATABASE_DESIGN.md`: Schema quan hệ đề xuất; chưa được ứng dụng khởi tạo.
+- `SCHEDULING_RULES.md`: Đặc tả ràng buộc và bảng đối chiếu hiện trạng engine.
+- `security_spec.md`: Yêu cầu bảo mật/checklist thiết kế; chưa phải báo cáo kiểm thử bảo mật.
+
+> **Hiện trạng triển khai:** Firestore là nguồn dữ liệu chính; ứng dụng tải và lưu dữ liệu sau khi đăng nhập Google. Lần kết nối đầu có thể migration dữ liệu từ `localStorage` cũ. Dữ liệu hiện còn đóng gói trong một document; ERD mô tả schema quan hệ tương lai, chưa được áp dụng. Xem `ARCHITECTURE.md`.
+
+### Tài khoản cục bộ
+- Tài khoản **Admin** có quyền quản lý và chỉnh sửa; tài khoản **Xem/In** chỉ xem, xuất và in thời khóa biểu.
+- Mật khẩu khởi tạo cho cả hai tài khoản là `123456`. Đăng nhập rồi chọn biểu tượng chìa khóa để đổi mật khẩu.
+- Tài khoản Admin/Xem-In gắn với UID Google và mật khẩu được lưu dạng hash trong Firestore. Role hiện chưa được Firestore Rules kiểm tra phía server; xem `ARCHITECTURE.md` và `security_spec.md`.
+- Admin có thể tải bản sao lưu JSON và khôi phục dữ liệu từ file trong mục **Sao lưu**.

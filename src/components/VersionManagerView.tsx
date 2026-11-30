@@ -132,7 +132,7 @@ export const VersionManagerView: React.FC<VersionManagerViewProps> = ({
           <button
             onClick={handlePruneStorage}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg transition-colors cursor-pointer"
-            title="Xóa các phiên bản cũ không kích hoạt để giải phóng bộ nhớ localStorage"
+            title="Xóa các phiên bản cũ không kích hoạt để giảm dung lượng dữ liệu Firestore"
           >
             <HardDrive className="w-4 h-4 text-slate-500" />
             <span>Dọn dẹp bộ nhớ ({versions.length} bản lưu)</span>

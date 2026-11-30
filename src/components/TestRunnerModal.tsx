@@ -36,19 +36,19 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({ isOpen, onClos
     <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
       <div className="bg-white rounded-2xl max-w-3xl w-full max-h-[90vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden animate-in fade-in">
         {/* Header */}
-        <div className="p-5 border-b border-slate-200 bg-gradient-to-r from-purple-900 to-indigo-900 text-white flex items-center justify-between">
+        <div className="p-5 border-b border-violet-100 bg-gradient-to-r from-violet-50 to-indigo-50 text-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-purple-500/30 flex items-center justify-center border border-purple-400/30">
-              <ShieldCheck className="w-5 h-5 text-purple-300" />
+            <div className="w-9 h-9 rounded-xl bg-violet-100 flex items-center justify-center border border-violet-200">
+              <ShieldCheck className="w-5 h-5 text-violet-700" />
             </div>
             <div>
               <h2 className="text-base font-bold">BỘ 12 BÀI KIỂM THỬ THUẬT TOÁN (AUTOMATED TEST SUITE)</h2>
-              <p className="text-xs text-purple-200">
+              <p className="text-xs text-slate-600">
                 Xác thực các ràng buộc cứng (Hard constraints) và ràng buộc mềm (Soft constraints)
               </p>
             </div>
           </div>
-          <button onClick={onClose} className="p-1.5 rounded-lg text-purple-200 hover:text-white hover:bg-white/10">
+          <button onClick={onClose} className="p-1.5 rounded-lg text-slate-500 hover:text-slate-800 hover:bg-white/80">
             <X className="w-5 h-5" />
           </button>
         </div>

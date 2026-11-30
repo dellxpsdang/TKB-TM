@@ -78,6 +78,7 @@ export const FixedPeriodsView: React.FC<FixedPeriodsViewProps> = ({ storage }) =
   const [subRulePeriodsCount, setSubRulePeriodsCount] = useState<number>(3);
   const [subRuleScope, setSubRuleScope] = useState<'ALL_SCHOOL' | 'GRADE' | 'CLASS'>('ALL_SCHOOL');
   const [subRuleTargetGrades, setSubRuleTargetGrades] = useState<number[]>([6, 7, 8, 9]);
+  const [subRuleTargetClassIds, setSubRuleTargetClassIds] = useState<string[]>([]);
   const [subRuleNotes, setSubRuleNotes] = useState('');
 
   // Modal State for CrossSessionPairing (Tab 2)
@@ -114,6 +115,7 @@ export const FixedPeriodsView: React.FC<FixedPeriodsViewProps> = ({ storage }) =
     setSubRulePeriodsCount(3);
     setSubRuleScope('ALL_SCHOOL');
     setSubRuleTargetGrades([6, 7, 8, 9]);
+    setSubRuleTargetClassIds([]);
     setSubRuleNotes('Toàn bộ các lớp học HĐTN vào Chiều Thứ 2 tiết 1-3.');
     setIsFixedSubModalOpen(true);
   };
@@ -128,12 +130,17 @@ export const FixedPeriodsView: React.FC<FixedPeriodsViewProps> = ({ storage }) =
     setSubRulePeriodsCount(rule.periods_count);
     setSubRuleScope(rule.target_scope);
     setSubRuleTargetGrades(rule.target_grades || [6, 7, 8, 9]);
+    setSubRuleTargetClassIds(rule.target_class_ids || []);
     setSubRuleNotes(rule.notes || '');
     setIsFixedSubModalOpen(true);
   };
 
   const handleSaveFixedSub = (e: React.FormEvent) => {
     e.preventDefault();
+    if (subRuleScope === 'CLASS' && subRuleTargetClassIds.length === 0) {
+      showToast('Hãy chọn ít nhất một lớp áp dụng.');
+      return;
+    }
     const item: FixedSubjectSessionRule = {
       id: editingFixedSub ? editingFixedSub.id : `rule-fixed-sub-${Date.now()}`,
       name: subRuleName,
@@ -144,6 +151,7 @@ export const FixedPeriodsView: React.FC<FixedPeriodsViewProps> = ({ storage }) =
       periods_count: Number(subRulePeriodsCount),
       target_scope: subRuleScope,
       target_grades: subRuleScope === 'GRADE' ? subRuleTargetGrades : [6, 7, 8, 9],
+      target_class_ids: subRuleScope === 'CLASS' ? subRuleTargetClassIds : [],
       active: true,
       notes: subRuleNotes,
     };
@@ -168,7 +176,7 @@ export const FixedPeriodsView: React.FC<FixedPeriodsViewProps> = ({ storage }) =
     setPairingSubjectIds([tinSub?.id || 'sub-tin', gdtcSub?.id || 'sub-gdtc']);
     setPairingGrades([6, 7, 8, 9]);
     setPairingConsecutive(true);
-    setPairingNotes('Ghép Tin học và Thể dục vào cùng một buổi chéo để học sinh chỉ cần đi học 1 buổi chéo duy nhất.');
+    setPairingNotes('Tin học 2 tiết luân phiên tuần chẵn/lẻ; GDTC 2 tiết mọi tuần. Khi có Tin, hai môn xếp liền nhau trong cùng buổi chiều, thứ tự linh hoạt và có thể đổi giữa các lớp. Tuần nghỉ Tin vẫn giữ nguyên lịch GDTC.');
     setIsPairingModalOpen(true);
   };
 
@@ -222,7 +230,7 @@ export const FixedPeriodsView: React.FC<FixedPeriodsViewProps> = ({ storage }) =
     const res = storage.applyOptimizedInformaticsWholeSchool();
     setInformaticsConfigs({ ...storage.getInformaticsGradeConfigs() });
     showToast(
-      `⚡ Đã áp dụng phân bổ chuẩn toàn trường: Khối 6 & 8 (Tuần chẵn 2 tiết) • Khối 7 & 9 (Tuần lẻ 2 tiết) cho ${res.updatedCount} lớp.`
+      `⚡ Đã áp dụng phân bổ chuẩn toàn trường: Khối 6 & 9 (Tuần lẻ 2 tiết) • Khối 7 & 8 (Tuần chẵn 2 tiết) cho ${res.updatedCount} lớp.`
     );
   };
 
@@ -336,7 +344,7 @@ export const FixedPeriodsView: React.FC<FixedPeriodsViewProps> = ({ storage }) =
         priority_order: 1,
         consecutive: true,
         active: true,
-        notes: 'Xếp trọn gói Tiết 1,2 Tin học (phòng máy) và Tiết 3,4 Thể dục (sân bãi) trong cùng một buổi chiều.',
+        notes: 'Tin học 2 tiết theo tuần chẵn/lẻ; GDTC 2 tiết mọi tuần. Khi có Tin, hai môn xếp liền nhau trong cùng buổi chiều, thứ tự linh hoạt; tuần nghỉ Tin vẫn giữ lịch GDTC.',
       });
       showToast('Đã thêm thành công cặp môn Tin học & Thể dục!');
     } else if (type === 'CONG_NGHE_NGHE_THUAT') {
@@ -435,7 +443,7 @@ export const FixedPeriodsView: React.FC<FixedPeriodsViewProps> = ({ storage }) =
                 </h2>
               </div>
               <p className="text-xs text-indigo-100/90 mt-1 leading-relaxed">
-                💡 <strong>1. Chéo môn đi kèm:</strong> Ghép cặp các môn học chéo buổi đi chung (VD: <strong>Tin học (Tiết 1,2)</strong> + <strong>Thể dục (Tiết 3,4)</strong>) để học sinh chỉ đi học 1 buổi chéo duy nhất.<br className="hidden sm:inline" />
+                💡 <strong>1. Chéo môn đi kèm:</strong> Tin học luân phiên tuần; GDTC học hằng tuần. Khi có Tin, hai môn xếp liền nhau và được đổi thứ tự giữa các lớp.<br className="hidden sm:inline" />
                 💡 <strong>2. Tin học tuần chẵn/lẻ:</strong> Cho phép thiết lập học 2 tiết/tuần chẵn hoặc lẻ cho từng khối (K6, K7, K8, K9), giải phóng 50% phòng máy và cho phép xoay tua tối ưu.
               </p>
             </div>
@@ -522,10 +530,10 @@ export const FixedPeriodsView: React.FC<FixedPeriodsViewProps> = ({ storage }) =
             <button
               onClick={handleApplyOptimizedWholeSchool}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-teal-600 hover:bg-teal-700 rounded-lg shadow-sm transition-colors cursor-pointer"
-              title="Khối 6&8 Chẵn, Khối 7&9 Lẻ"
+              title="Khối 6&9 Lẻ, Khối 7&8 Chẵn"
             >
               <Zap className="w-4 h-4" />
-              <span>⚡ Áp Dụng Chuẩn Toàn Trường (K6,8 Chẵn - K7,9 Lẻ)</span>
+              <span>⚡ Áp Dụng Chuẩn Toàn Trường (K6,9 Lẻ - K7,8 Chẵn)</span>
             </button>
           )}
 
@@ -629,7 +637,7 @@ export const FixedPeriodsView: React.FC<FixedPeriodsViewProps> = ({ storage }) =
                               ? 'Toàn trường (Tất cả các lớp)'
                               : rule.target_scope === 'GRADE'
                               ? `Các khối: ${rule.target_grades?.join(', ')}`
-                              : 'Lớp cụ thể'}
+                              : `Lớp: ${(rule.target_class_ids || []).map((id) => classes.find((item) => item.id === id)?.class_code || id).join(', ') || 'Chưa chọn lớp'}`}
                           </span>
                         </div>
                       </div>
@@ -696,7 +704,7 @@ export const FixedPeriodsView: React.FC<FixedPeriodsViewProps> = ({ storage }) =
                   - Học sinh không phải đến trường 2 - 3 buổi chéo rải rác chỉ để học 1-2 tiết lẻ.
                 </p>
                 <p>
-                  - Ví dụ: Lớp <strong>6A1</strong> khi xếp chéo buổi sẽ học trọn gói <strong>Tiết 1,2 Tin học (phòng máy)</strong> và <strong>Tiết 3,4 Thể dục (sân bãi)</strong> trong cùng một buổi chiều.
+                  - Khi có Tin: xếp Tin và GDTC liền nhau trong cùng buổi chiều; các lớp có thể đổi thứ tự hai môn. Tuần nghỉ Tin vẫn giữ nguyên lịch GDTC.
                 </p>
               </div>
             </div>
@@ -795,7 +803,7 @@ export const FixedPeriodsView: React.FC<FixedPeriodsViewProps> = ({ storage }) =
                       <div className="flex items-center justify-between">
                         <span className="text-slate-500 font-semibold text-[11px]">Xếp liên tiếp trong buổi:</span>
                         <span className="px-2 py-0.5 rounded text-[10px] font-black bg-emerald-100 text-emerald-800">
-                          {pairing.consecutive ? '✓ Có (Tiết 1,2 môn A ➔ Tiết 3,4 môn B)' : 'Linh hoạt'}
+                          {pairing.consecutive ? '✓ Có (hai môn liền nhau; thứ tự linh hoạt)' : 'Linh hoạt'}
                         </span>
                       </div>
                     </div>
@@ -870,7 +878,7 @@ export const FixedPeriodsView: React.FC<FixedPeriodsViewProps> = ({ storage }) =
                     THIẾT LẬP HỌC THEO TUẦN CHẴN VÀ LẺ CHO MÔN TIN HỌC TỪNG KHỐI
                   </h3>
                   <p className="text-xs text-teal-100/90 mt-1.5 leading-relaxed">
-                    💡 <strong>Tại sao học 2 tiết tuần chẵn/lẻ?</strong> Môn Tin học có định mức 1 tiết/tuần. Nếu mỗi tuần học 1 tiết, học sinh vừa mở máy, đăng nhập đã hết giờ. Khi cấu hình <strong>2 tiết / tuần Chẵn</strong> (hoặc Lẻ), học sinh được thực hành trọn vẹn 2 tiết liền mạch, đồng thời <strong>1 phòng máy tính có thể phục vụ số lượng lớp gấp đôi</strong> (Khối 6 & 8 học tuần chẵn; Khối 7 & 9 học tuần lẻ).
+                    💡 <strong>Tại sao học 2 tiết cách tuần?</strong> Môn Tin học có định mức 1 tiết/tuần; học sinh học 2 tiết liền vào tuần được phân công và nghỉ tuần xen kẽ. Khối 6, 9 học tuần lẻ; khối 7, 8 học tuần chẵn, giúp phòng máy phục vụ luân phiên các khối.
                   </p>
                 </div>
               </div>
@@ -890,7 +898,7 @@ export const FixedPeriodsView: React.FC<FixedPeriodsViewProps> = ({ storage }) =
                   className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-teal-500 to-emerald-600 hover:from-teal-600 hover:to-emerald-700 text-white font-black text-xs shadow-md shadow-teal-500/20 cursor-pointer transition-all flex items-center gap-1.5"
                 >
                   <Sparkles className="w-4 h-4 text-amber-200" />
-                  <span>⚡ Phân Bổ Chuẩn: K6,8 (Tuần Chẵn) • K7,9 (Tuần Lẻ)</span>
+                  <span>⚡ Phân Bổ Chuẩn: K6,9 (Tuần Lẻ) • K7,8 (Tuần Chẵn)</span>
                 </button>
 
                 <button
@@ -1391,7 +1399,7 @@ export const FixedPeriodsView: React.FC<FixedPeriodsViewProps> = ({ storage }) =
               {/* Scope Selection */}
               <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
                 <label className="block font-bold text-slate-800 mb-1.5">Phạm vi áp dụng:</label>
-                <div className="grid grid-cols-2 gap-2 mb-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mb-2">
                   <button
                     type="button"
                     onClick={() => setSubRuleScope('ALL_SCHOOL')}
@@ -1414,6 +1422,17 @@ export const FixedPeriodsView: React.FC<FixedPeriodsViewProps> = ({ storage }) =
                   >
                     Theo từng khối
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setSubRuleScope('CLASS')}
+                    className={`p-2 rounded-lg border text-center font-bold transition-all cursor-pointer ${
+                      subRuleScope === 'CLASS'
+                        ? 'bg-amber-600 text-white border-amber-600 shadow-2xs'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    Theo từng lớp
+                  </button>
                 </div>
 
                 {subRuleScope === 'GRADE' && (
@@ -1432,6 +1451,24 @@ export const FixedPeriodsView: React.FC<FixedPeriodsViewProps> = ({ storage }) =
                         Khối {g}
                       </button>
                     ))}
+                  </div>
+                )}
+                {subRuleScope === 'CLASS' && (
+                  <div className="pt-2 border-t border-slate-200">
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-600">Chọn các lớp áp dụng HĐTN cố định:</span>
+                      <button type="button" onClick={() => setSubRuleTargetClassIds(classes.filter((item) => item.active).map((item) => item.id))} className="text-[11px] font-bold text-blue-700 hover:underline">Chọn tất cả</button>
+                    </div>
+                    <div className="grid max-h-40 grid-cols-2 gap-1.5 overflow-y-auto sm:grid-cols-3">
+                      {classes.filter((item) => item.active).map((classItem) => {
+                        const selected = subRuleTargetClassIds.includes(classItem.id);
+                        return <label key={classItem.id} className={`flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-2 text-xs font-semibold ${selected ? 'border-blue-300 bg-blue-50 text-blue-800' : 'border-slate-200 bg-white text-slate-700'}`}>
+                          <input type="checkbox" checked={selected} onChange={() => setSubRuleTargetClassIds((current) => current.includes(classItem.id) ? current.filter((id) => id !== classItem.id) : [...current, classItem.id])} className="accent-blue-600" />
+                          {classItem.class_code}
+                        </label>;
+                      })}
+                    </div>
+                    <p className="mt-2 text-[10px] text-slate-500">Đã chọn {subRuleTargetClassIds.length} lớp. HĐTN sẽ được khóa đúng buổi/tiết đã đặt cho từng lớp này.</p>
                   </div>
                 )}
               </div>
@@ -1557,7 +1594,7 @@ export const FixedPeriodsView: React.FC<FixedPeriodsViewProps> = ({ storage }) =
                 <div>
                   <span className="font-bold text-slate-800">Xếp liên tiếp trong buổi</span>
                   <span className="block text-[11px] text-slate-500">
-                    Ví dụ: Tiết 1,2 học Tin học thì Tiết 3,4 học Thể dục, liền mạch không bị trống tiết.
+                    Tin học học 2 tiết luân phiên; GDTC học 2 tiết hằng tuần. Khi có Tin, hai môn xếp liền nhau theo thứ tự linh hoạt; tuần nghỉ Tin vẫn giữ lịch GDTC.
                   </span>
                 </div>
               </label>

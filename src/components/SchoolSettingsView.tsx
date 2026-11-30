@@ -8,7 +8,7 @@ import {
   HelpCircle,
   ShieldAlert,
 } from 'lucide-react';
-import { SchoolSettings, SchedulingConfig } from '../types';
+import { SchoolSettings, SchedulingConfig, DAYS_OF_WEEK, DAY_NAMES } from '../types';
 import { StorageService } from '../db/storage';
 
 interface SchoolSettingsViewProps {
@@ -128,6 +128,25 @@ export const SchoolSettingsView: React.FC<SchoolSettingsViewProps> = ({ storage 
                 className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2.5 font-bold"
               />
               <p className="text-[10px] text-slate-400 mt-1">Mặc định THCS: 5 tiết</p>
+            </div>
+
+            <div className="sm:col-span-3 rounded-xl border border-blue-100 bg-blue-50/50 p-4">
+              <h4 className="font-bold text-slate-800 mb-1">Số tiết buổi sáng theo ngày</h4>
+              <p className="text-[10px] text-slate-500 mb-3">Thiết lập số tiết tối đa buổi sáng riêng cho từng ngày trong tuần.</p>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                {DAYS_OF_WEEK.map((day) => (
+                  <label key={day} className="block">
+                    <span className="block font-bold text-slate-700 mb-1">{DAY_NAMES[day]}</span>
+                    <input type="number" min={0} max={5}
+                      value={settings.morning_periods_by_day?.[day] ?? settings.morning_periods}
+                      onChange={(e) => setSettings({ ...settings, morning_periods_by_day: {
+                        ...settings.morning_periods_by_day,
+                        [day]: Math.max(0, Math.min(5, Number(e.target.value))),
+                      } })}
+                      className="w-full bg-white border border-slate-300 rounded-lg p-2.5 font-bold" />
+                  </label>
+                ))}
+              </div>
             </div>
 
             <div>

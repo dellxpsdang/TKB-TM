@@ -40,9 +40,10 @@ import { StorageService } from '../db/storage';
 
 interface TeacherAvailabilityViewProps {
   storage: StorageService;
+  initialTeacherId?: string;
 }
 
-export const TeacherAvailabilityView: React.FC<TeacherAvailabilityViewProps> = ({ storage }) => {
+export const TeacherAvailabilityView: React.FC<TeacherAvailabilityViewProps> = ({ storage, initialTeacherId }) => {
   // Reactive state synced with storage
   const [teachers, setTeachers] = useState<Teacher[]>(() => storage.getTeachers());
   const [teacherAvail, setTeacherAvail] = useState<TeacherAvailability[]>(() => storage.getDB().teacherAvailability || []);
@@ -70,8 +71,14 @@ export const TeacherAvailabilityView: React.FC<TeacherAvailabilityViewProps> = (
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'HAS_DAY_OFF' | 'NO_DAY_OFF'>('ALL');
 
   // Individual Teacher Selector
-  const [selectedTeacherId, setSelectedTeacherId] = useState<string>(teachers[0]?.id || '');
+  const [selectedTeacherId, setSelectedTeacherId] = useState<string>(initialTeacherId || teachers[0]?.id || '');
   const selectedTeacher = teachers.find((t) => t.id === selectedTeacherId);
+
+  useEffect(() => {
+    if (!initialTeacherId) return;
+    setSelectedTeacherId(initialTeacherId);
+    setViewMode('INDIVIDUAL');
+  }, [initialTeacherId]);
 
   // Suggestion Modal state
   const [isSuggestModalOpen, setIsSuggestModalOpen] = useState(false);
@@ -200,12 +207,12 @@ export const TeacherAvailabilityView: React.FC<TeacherAvailabilityViewProps> = (
     setSuggestions(suggested);
 
     // Default select all active teachers
-    const allIds = suggested.map((s) => s.teacher_id);
+    const allIds = suggested.filter((s) => s.can_take_day_off).map((s) => s.teacher_id);
     setSelectedTeacherIdsToApply(allIds);
 
     // Initial customized days match suggested days
     const customMap: Record<string, DayOfWeek> = {};
-    suggested.forEach((s) => {
+    suggested.filter((s) => s.can_take_day_off).forEach((s) => {
       customMap[s.teacher_id] = s.suggested_day_off;
     });
     setCustomizedDays(customMap);
@@ -219,11 +226,11 @@ export const TeacherAvailabilityView: React.FC<TeacherAvailabilityViewProps> = (
     const suggested = storage.suggestTeacherDaysOff({ onlyUnassigned: unassigned });
     setSuggestions(suggested);
 
-    const allIds = suggested.map((s) => s.teacher_id);
+    const allIds = suggested.filter((s) => s.can_take_day_off).map((s) => s.teacher_id);
     setSelectedTeacherIdsToApply(allIds);
 
     const customMap: Record<string, DayOfWeek> = {};
-    suggested.forEach((s) => {
+    suggested.filter((s) => s.can_take_day_off).forEach((s) => {
       customMap[s.teacher_id] = s.suggested_day_off;
     });
     setCustomizedDays(customMap);
@@ -231,10 +238,11 @@ export const TeacherAvailabilityView: React.FC<TeacherAvailabilityViewProps> = (
 
   // Toggle selection in modal
   const handleToggleSelectAllInModal = () => {
-    if (selectedTeacherIdsToApply.length === suggestions.length) {
+    const eligibleIds = suggestions.filter((s) => s.can_take_day_off).map((s) => s.teacher_id);
+    if (selectedTeacherIdsToApply.length === eligibleIds.length) {
       setSelectedTeacherIdsToApply([]);
     } else {
-      setSelectedTeacherIdsToApply(suggestions.map((s) => s.teacher_id));
+      setSelectedTeacherIdsToApply(eligibleIds);
     }
   };
 
@@ -255,7 +263,14 @@ export const TeacherAvailabilityView: React.FC<TeacherAvailabilityViewProps> = (
       day: customizedDays[tId] || 'WED',
     }));
 
-    const res = storage.applyTeacherDaysOff(itemsToApply, !onlyUnassigned);
+    const includesInvalidMonday = itemsToApply.some((item) => suggestions.some((suggestion) =>
+      suggestion.teacher_id === item.teacher_id && suggestion.current_day_off === 'MON' && (suggestion.is_homeroom || suggestion.teaches_hdtn)
+    ));
+    const res = storage.applyTeacherDaysOff(itemsToApply, !onlyUnassigned || includesInvalidMonday);
+    if (res.conflicts.length > 0) {
+      showToast(`Không thể áp dụng vì sẽ thiếu giáo viên trực dạy: ${res.conflicts.join(' ')}`);
+      return;
+    }
     setIsSuggestModalOpen(false);
     setViewMode('OVERVIEW_MATRIX');
     showToast(`⚡ Đã áp dụng ngày nghỉ chuyên môn cho ${res.appliedCount} giáo viên! Đảm bảo 100% đủ giáo viên giảng dạy.`);
@@ -299,6 +314,14 @@ export const TeacherAvailabilityView: React.FC<TeacherAvailabilityViewProps> = (
   const handleQuickCycleDayOff = (teacherId: string, day: DayOfWeek) => {
     const current = getTeacherDayStatus(teacherId, day);
     const teacher = teachers.find((t) => t.id === teacherId);
+
+    if (current.type === 'AVAILABLE') {
+      const conflicts = storage.validateTeacherDayOffSchedule([{ teacher_id: teacherId, day }], false);
+      if (conflicts.length > 0) {
+        showToast(`Không thể xếp nghỉ: ${conflicts.join(' ')}`);
+        return;
+      }
+    }
 
     // Clear existing for this teacher & day
     const records = teacherAvail.filter(
@@ -363,6 +386,12 @@ export const TeacherAvailabilityView: React.FC<TeacherAvailabilityViewProps> = (
   };
 
   const handleSetDayOffForSelected = (day: DayOfWeek) => {
+    const conflicts = storage.validateTeacherDayOffSchedule([{ teacher_id: selectedTeacherId, day }], false);
+    if (conflicts.length > 0) {
+      showToast(`Không thể xếp nghỉ: ${conflicts.join(' ')}`);
+      return;
+    }
+
     const records = teacherAvail.filter(
       (ta) => ta.teacher_id === selectedTeacherId && ta.day_of_week === day
     );
@@ -392,23 +421,23 @@ export const TeacherAvailabilityView: React.FC<TeacherAvailabilityViewProps> = (
   return (
     <div className="space-y-6">
       {/* Educational Banner */}
-      <div className="bg-gradient-to-r from-purple-900 via-indigo-900 to-slate-900 text-white rounded-2xl p-5 shadow-sm border border-purple-800/40">
+      <div className="bg-gradient-to-r from-violet-50 via-blue-50 to-slate-50 text-slate-800 rounded-2xl p-5 shadow-sm border border-violet-100">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="flex items-start gap-3.5">
-            <div className="w-12 h-12 rounded-xl bg-purple-500/20 flex items-center justify-center border border-purple-400/30 shrink-0">
-              <CalendarClock className="w-6 h-6 text-purple-300" />
+            <div className="w-12 h-12 rounded-xl bg-violet-100 flex items-center justify-center border border-violet-200 shrink-0">
+              <CalendarClock className="w-6 h-6 text-violet-700" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-purple-400/20 text-purple-300 border border-purple-300/30">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-white/80 text-violet-700 border border-violet-200">
                   Chuẩn hóa sư phạm
                 </span>
                 <h2 className="text-lg font-black tracking-tight">
                   LỊCH NGHỈ CHUYÊN MÔN & QUẢN LÝ GIỜ RẢNH GIÁO VIÊN THCS
                 </h2>
               </div>
-              <p className="text-xs text-purple-100/90 mt-1 leading-relaxed">
-                Đảm bảo mỗi giáo viên có ít nhất <strong>1 ngày nghỉ trọn vẹn trong tuần</strong> • Thuật toán tối ưu đảm bảo <strong>không bao giờ nghỉ trùng gây thiếu giáo viên bộ môn</strong> • GVCN tự động tránh Thứ 2 (Chào cờ/HĐTN) và Thứ 6 (Sinh hoạt lớp).
+              <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                Đề xuất ngày nghỉ cho giáo viên khi vẫn giữ <strong>ít nhất một giáo viên mỗi tổ trong từng ngày học</strong> • Tổ chỉ có 1 giáo viên sẽ không được xếp nghỉ trọn ngày • GVCN tránh Thứ 2 (Chào cờ/HĐTN).
               </p>
             </div>
           </div>
@@ -421,13 +450,13 @@ export const TeacherAvailabilityView: React.FC<TeacherAvailabilityViewProps> = (
               title="Thuật toán phân tích tổ bộ môn, chủ nhiệm và định mức tiết để tự động đề xuất ngày nghỉ cho toàn trường"
             >
               <Sparkles className="w-4 h-4 text-amber-950 fill-amber-950 animate-pulse" />
-              <span>⚡ Tự Động Đề Xuất Ngày Nghỉ (≥1 ngày/tuần)</span>
+              <span>⚡ Đề Xuất Ngày Nghỉ An Toàn</span>
             </button>
 
             {/* Clear All Days Off */}
             <button
               onClick={() => setIsConfirmClearOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-purple-200 bg-white/10 hover:bg-white/20 border border-white/15 rounded-xl transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-violet-700 bg-white/80 hover:bg-white border border-violet-200 rounded-xl transition-colors cursor-pointer"
               title="Xóa tất cả ngày nghỉ cả ngày để xếp lại từ đầu"
             >
               <RotateCcw className="w-3.5 h-3.5" />
@@ -937,7 +966,7 @@ export const TeacherAvailabilityView: React.FC<TeacherAvailabilityViewProps> = (
                 </div>
                 <div>
                   <h3 className="text-base font-black text-slate-900">
-                    BẢNG ĐỀ XUẤT GIÁO VIÊN NGHỈ ÍT NHẤT 1 NGÀY TRONG TUẦN
+                    BẢNG ĐỀ XUẤT NGÀY NGHỈ GIÁO VIÊN CÓ KIỂM TRA ĐỦ NGƯỜI
                   </h3>
                   <p className="text-xs text-slate-600 mt-0.5">
                     Hệ thống tự động phân bổ so le trong tổ bộ môn, tránh ngày chào cờ & sinh hoạt lớp cho GVCN
@@ -969,8 +998,10 @@ export const TeacherAvailabilityView: React.FC<TeacherAvailabilityViewProps> = (
                     <strong>Nguyên tắc phân bổ sư phạm chuẩn:</strong>
                   </p>
                   <ul className="list-disc list-inside space-y-0.5 text-blue-800 text-[11px]">
-                    <li><strong>Giáo viên chủ nhiệm (GVCN):</strong> Khóa cứng không xếp nghỉ Thứ 2 (Chào cờ/HĐTN đầu tuần) & Thứ 6 (SHL), ưu tiên nghỉ Thứ 3, 4, 5.</li>
-                    <li><strong>Cùng tổ bộ môn:</strong> Phân bổ ngày nghỉ rải đều so le để trường luôn có đủ giáo viên giảng dạy các môn văn hóa mỗi ngày.</li>
+                    <li><strong>Giáo viên chủ nhiệm (GVCN):</strong> Tránh xếp nghỉ Thứ 2 (Chào cờ/HĐTN đầu tuần); có thể đề xuất nghỉ Thứ 3 đến Thứ 6.</li>
+                    <li><strong>Giáo viên được phân công HĐTN:</strong> Không đề xuất và không cho chọn nghỉ Thứ 2.</li>
+                    <li><strong>Đủ giáo viên trực dạy:</strong> Không đề xuất ngày nghỉ nếu sau đó không còn giáo viên nào trong tổ; hệ thống chặn lịch tùy chỉnh gây thiếu người.</li>
+                    <li><strong>Tổ chỉ có 1 giáo viên:</strong> Không xếp nghỉ trọn ngày vì sẽ không còn giáo viên phụ trách môn đó.</li>
                     <li><strong>Tùy chỉnh linh hoạt:</strong> Quý Thầy/Cô có thể nhấp vào cột <strong>"Ngày nghỉ đề xuất"</strong> để chọn ngày nghỉ khác theo nguyện vọng trước khi áp dụng.</li>
                   </ul>
                 </div>
@@ -988,7 +1019,7 @@ export const TeacherAvailabilityView: React.FC<TeacherAvailabilityViewProps> = (
                           className="p-1 rounded hover:bg-slate-200 cursor-pointer"
                           title="Chọn tất cả / Bỏ chọn"
                         >
-                          {selectedTeacherIdsToApply.length === suggestions.length ? (
+                          {selectedTeacherIdsToApply.length === suggestions.filter((s) => s.can_take_day_off).length ? (
                             <CheckSquare className="w-4 h-4 text-purple-600" />
                           ) : (
                             <Square className="w-4 h-4 text-slate-400" />
@@ -1019,10 +1050,11 @@ export const TeacherAvailabilityView: React.FC<TeacherAvailabilityViewProps> = (
                           <td className="p-3 text-center">
                             <button
                               type="button"
-                              onClick={() => handleToggleTeacherInModal(item.teacher_id)}
-                              className="p-1 rounded hover:bg-slate-200 cursor-pointer"
+                              onClick={() => item.can_take_day_off && handleToggleTeacherInModal(item.teacher_id)}
+                              disabled={!item.can_take_day_off}
+                              className={`p-1 rounded ${item.can_take_day_off ? 'hover:bg-slate-200 cursor-pointer' : 'cursor-not-allowed opacity-40'}`}
                             >
-                              {isSelected ? (
+                              {item.can_take_day_off && isSelected ? (
                                 <CheckSquare className="w-4 h-4 text-purple-600" />
                               ) : (
                                 <Square className="w-4 h-4 text-slate-400" />
@@ -1042,6 +1074,7 @@ export const TeacherAvailabilityView: React.FC<TeacherAvailabilityViewProps> = (
                             ) : (
                               <span className="text-slate-400 text-[11px]">Bộ môn</span>
                             )}
+                            {item.teaches_hdtn && <span className="mt-1 inline-block rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-black text-amber-800">Dạy HĐTN · Không nghỉ T2</span>}
                           </td>
                           <td className="p-3 text-center font-bold text-slate-800">
                             {item.total_periods} tiết/tuần
@@ -1056,23 +1089,24 @@ export const TeacherAvailabilityView: React.FC<TeacherAvailabilityViewProps> = (
                             )}
                           </td>
                           <td className="p-3 text-center bg-purple-50/30">
-                            <select
-                              value={chosenDay}
-                              onChange={(e) => {
-                                const newDay = e.target.value as DayOfWeek;
-                                setCustomizedDays((prev) => ({
-                                  ...prev,
-                                  [item.teacher_id]: newDay,
-                                }));
-                              }}
-                              className="w-full bg-white border border-purple-300 font-black text-purple-900 rounded-lg px-2 py-1 text-xs focus:ring-2 focus:ring-purple-500 cursor-pointer"
-                            >
-                              {schoolDays.map((d) => (
-                                <option key={d} value={d}>
-                                  {DAY_NAMES[d]} {item.is_homeroom && (d === 'MON' || d === 'FRI') ? '⚠️ (Chủ nhiệm)' : ''}
-                                </option>
-                              ))}
-                            </select>
+                            {item.can_take_day_off ? (
+                              <select
+                                value={chosenDay}
+                                onChange={(e) => {
+                                  const newDay = e.target.value as DayOfWeek;
+                                  setCustomizedDays((prev) => ({ ...prev, [item.teacher_id]: newDay }));
+                                }}
+                                className="w-full bg-white border border-purple-300 font-black text-purple-900 rounded-lg px-2 py-1 text-xs focus:ring-2 focus:ring-purple-500 cursor-pointer"
+                              >
+                                {schoolDays.filter((d) => !(d === 'MON' && (item.is_homeroom || item.teaches_hdtn))).map((d) => (
+                                  <option key={d} value={d}>
+                                    {DAY_NAMES[d]}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <span className="text-[11px] font-semibold text-amber-800">Không đề xuất nghỉ</span>
+                            )}
                           </td>
                           <td className="p-3 text-slate-600 text-[11px] leading-relaxed">
                             {item.reason}

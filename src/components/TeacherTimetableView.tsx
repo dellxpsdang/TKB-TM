@@ -130,26 +130,26 @@ export const TeacherTimetableView: React.FC<TeacherTimetableViewProps> = ({ stor
   return (
     <div className="space-y-4 sm:space-y-6">
       {/* Week Selector Banner */}
-      <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-blue-950 text-white rounded-2xl p-4 shadow-sm border border-indigo-900/40 space-y-3">
+      <div className="bg-gradient-to-r from-slate-50 via-indigo-50 to-blue-50 text-slate-800 rounded-2xl p-4 shadow-sm border border-indigo-100 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-indigo-500/20 flex items-center justify-center border border-indigo-400/30 shrink-0">
-              <CalendarDays className="w-5 h-5 text-indigo-300" />
+            <div className="w-10 h-10 rounded-xl bg-indigo-100 flex items-center justify-center border border-indigo-200 shrink-0">
+              <CalendarDays className="w-5 h-5 text-indigo-700" />
             </div>
             <div>
               <div className="flex items-center gap-2">
                 <span className="font-black text-sm">LỊCH DẠY TUẦN {selectedWeekNumber}</span>
                 <span className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase ${
-                  currentWeek?.week_pattern === 'EVEN' ? 'bg-indigo-500 text-white' : 'bg-purple-500 text-white'
+                  currentWeek?.week_pattern === 'EVEN' ? 'bg-indigo-100 text-indigo-800' : 'bg-purple-100 text-purple-800'
                 }`}>
                   {currentWeek?.week_pattern === 'EVEN' ? 'Tuần Chẵn (EVEN)' : 'Tuần Lẻ (ODD)'}
                 </span>
-                <span className="text-xs text-indigo-200">
+                <span className="text-xs text-indigo-700">
                   ({currentWeek?.start_date} ➔ {currentWeek?.end_date})
                 </span>
               </div>
-              <p className="text-[11px] text-slate-300 mt-0.5">
-                Phiên bản áp dụng: <strong className="text-white">{activeVersion?.version_name || 'TKB Mặc định'}</strong> ({activeVersion?.version_code})
+              <p className="text-[11px] text-slate-600 mt-0.5">
+                Phiên bản áp dụng: <strong className="text-slate-800">{activeVersion?.version_name || 'TKB Mặc định'}</strong> ({activeVersion?.version_code})
                 {activeVersion?.apply_from_week && ` • Áp dụng Tuần ${activeVersion.apply_from_week} - ${activeVersion.apply_to_week}`}
               </p>
             </div>
@@ -167,7 +167,7 @@ export const TeacherTimetableView: React.FC<TeacherTimetableViewProps> = ({ stor
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer flex flex-col items-center ${
                   isSelected
                     ? 'bg-blue-600 text-white shadow-md ring-2 ring-blue-300 font-black'
-                    : 'bg-white/10 hover:bg-white/20 text-slate-200 border border-white/10'
+                    : 'bg-white/80 hover:bg-white text-slate-700 border border-slate-200'
                 }`}
               >
                 <span>Tuần {w.week_number}</span>
@@ -404,8 +404,7 @@ export const TeacherTimetableView: React.FC<TeacherTimetableViewProps> = ({ stor
                         const rm = entry && entry.room_id ? rooms.find((r) => r.id === entry.room_id) : null;
 
                         const isFlag = day === 'MON' && periodNum === 1;
-                        const isHome = day === 'FRI' && periodNum === 5;
-                        const displaySubName = isFlag ? '🚩 Chào cờ' : isHome ? '👥 SHL' : sub?.subject_name;
+                        const displaySubName = isFlag ? '🚩 Chào cờ' : sub?.subject_name;
 
                         return (
                           <td
@@ -418,8 +417,8 @@ export const TeacherTimetableView: React.FC<TeacherTimetableViewProps> = ({ stor
                               <div
                                 className="h-full w-full p-1.5 sm:p-2 rounded-xl border flex flex-col justify-between shadow-2xs"
                                 style={{
-                                  backgroundColor: isFlag ? '#FEF2F2' : isHome ? '#EEF2FF' : sub ? `${sub.color}15` : '#F1F5F9',
-                                  borderColor: isFlag ? '#FCA5A5' : isHome ? '#C7D2FE' : sub ? `${sub.color}40` : '#CBD5E1',
+                                  backgroundColor: isFlag ? '#FEF2F2' : sub ? `${sub.color}15` : '#F1F5F9',
+                                  borderColor: isFlag ? '#FCA5A5' : sub ? `${sub.color}40` : '#CBD5E1',
                                 }}
                               >
                                 <div className="flex items-center justify-between">
@@ -428,7 +427,7 @@ export const TeacherTimetableView: React.FC<TeacherTimetableViewProps> = ({ stor
                                   </span>
                                   <span
                                     className="text-[11px] font-bold"
-                                    style={{ color: isFlag ? '#DC2626' : isHome ? '#4F46E5' : sub?.color || '#334155' }}
+                                    style={{ color: isFlag ? '#DC2626' : sub?.color || '#334155' }}
                                   >
                                     {displaySubName}
                                   </span>

@@ -1,5 +1,13 @@
 # THIẾT KẾ CƠ SỞ DỮ LIỆU (DATABASE DESIGN & ERD)
 
+> **Lưu ý hiện trạng:** Firestore hiện là nguồn dữ liệu chính; dữ liệu được tải khi đăng nhập Google và lưu vào `databases/default_school_db` dưới dạng một JSON document. `localStorage` chỉ được đọc khi cần migration một lần từ phiên bản cũ. Schema quan hệ dưới đây vẫn là thiết kế tham khảo; bảng, khóa ngoại, index và transaction chưa được áp dụng.
+
+## Mô hình dữ liệu đang chạy
+
+`AppDatabase` trong `src/db/storage.ts` gồm `schoolSettings`, `academicWeeks`, `classes`, `teachers`, `subjects`, `rooms`, `teachingAssignments`, `teachingRequirements`, `teacherAvailability`, `classAvailability`, `fixedPeriods`, `crossSessionPairings`, `fixedSubjectRules`, `timetableVersions`, `timetableEntries`, `schedulingConfig`, `userRole` và `informaticsGradeConfigs` (tùy chọn). Các collection này hiện được đóng gói thành một JSON document Firestore, chưa tách thành các document thực thể.
+
+Schema đề xuất bên dưới chưa bao quát đầy đủ các cấu hình ghép môn, quy tắc cố định môn và cấu hình Tin học theo khối trong mô hình chạy. Một số trường trong ERD cũng có thể khác kiểu hoặc khác hành vi so với interface TypeScript; cần migration và ràng buộc dữ liệu thực tế nếu chuyển sang database quan hệ.
+
 ## 1. SƠ ĐỒ QUAN HỆ THỰC THỂ (ERD)
 
 ```

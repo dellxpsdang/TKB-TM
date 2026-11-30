@@ -217,22 +217,22 @@ export const TeachingRequirementsView: React.FC<TeachingRequirementsViewProps> =
   return (
     <div className="space-y-4 sm:space-y-6">
       {/* Educational Header Banner */}
-      <div className="bg-gradient-to-r from-indigo-900 via-blue-900 to-slate-900 text-white rounded-2xl p-4 sm:p-5 shadow-sm border border-indigo-800/40">
+      <div className="bg-gradient-to-r from-indigo-50 via-blue-50 to-slate-50 text-slate-800 rounded-2xl p-4 sm:p-5 shadow-sm border border-indigo-100">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-xl bg-indigo-500/20 flex items-center justify-center border border-indigo-400/30 shrink-0">
-              <ListOrdered className="w-5 h-5 text-indigo-300" />
+            <div className="w-10 h-10 rounded-xl bg-indigo-100 flex items-center justify-center border border-indigo-200 shrink-0">
+              <ListOrdered className="w-5 h-5 text-indigo-700" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-indigo-400/20 text-indigo-300 border border-indigo-300/30">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-white/80 text-indigo-700 border border-indigo-200">
                   Phân Khối & Ràng Buộc
                 </span>
                 <h2 className="text-base sm:text-lg font-black tracking-tight">
                   YÊU CẦU XẾP TKB THEO TỪNG KHỐI LỚP (GRADE-PARTITIONED REQUIREMENTS)
                 </h2>
               </div>
-              <p className="text-xs text-indigo-100/90 mt-1 leading-relaxed">
+              <p className="text-xs text-slate-600 mt-1 leading-relaxed">
                 💡 Dễ dàng quản lý và phân loại theo <strong>Khối 6, Khối 7, Khối 8, Khối 9</strong>. Thiết lập ràng buộc <strong>Buổi chính khóa (Sáng)</strong>, <strong>Buổi chéo (Chiều)</strong>, <strong>Chu kỳ Tuần chẵn/lẻ (Tin học)</strong>, và <strong>Phòng chuyên dụng</strong>.
               </p>
             </div>
@@ -417,26 +417,26 @@ export const TeachingRequirementsView: React.FC<TeachingRequirementsViewProps> =
               className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden"
             >
               {/* Grade Section Header */}
-              <div className="p-4 bg-gradient-to-r from-slate-900 to-indigo-950 text-white flex flex-wrap items-center justify-between gap-3">
+              <div className="p-4 bg-gradient-to-r from-slate-50 to-indigo-50 text-slate-800 border-b border-indigo-100 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-blue-500/30 border border-blue-400/40 flex items-center justify-center font-black text-sm text-blue-200">
+                  <div className="w-9 h-9 rounded-xl bg-blue-100 border border-blue-200 flex items-center justify-center font-black text-sm text-blue-800">
                     K{group.grade}
                   </div>
                   <div>
                     <h3 className="font-black text-sm tracking-tight flex items-center gap-2">
                       <span>KHỐI {group.grade}</span>
-                      <span className="text-xs text-blue-200 font-semibold">
+                      <span className="text-xs text-blue-700 font-semibold">
                         ({st.classCount} lớp • {group.items.length} yêu cầu phân công)
                       </span>
                     </h3>
-                    <p className="text-[11px] text-slate-300">
+                    <p className="text-[11px] text-slate-600">
                       Định mức: {st.totalPeriods / (st.classCount || 1)} tiết/lớp/tuần • ☀️ Sáng: {st.morningCount} môn • 🌙 Chiều: {st.afternoonCount} môn • 🔄 Cách tuần: {st.biweeklyCount} môn
                     </p>
                   </div>
                 </div>
 
                 <div className="flex items-center gap-2 text-xs">
-                  <span className="px-2.5 py-1 rounded-lg bg-white/10 text-white font-bold border border-white/15">
+                  <span className="px-2.5 py-1 rounded-lg bg-white/80 text-slate-700 font-bold border border-slate-200">
                     Hiển thị {group.items.length} môn
                   </span>
                 </div>

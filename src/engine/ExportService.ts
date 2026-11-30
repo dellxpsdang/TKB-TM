@@ -1,4 +1,4 @@
-import * as XLSX from 'xlsx';
+import * as XLSX from 'xlsx-js-style';
 import {
   TimetableEntry,
   ClassItem,
@@ -11,6 +11,7 @@ import {
   SessionType,
 } from '../types';
 import { StorageService } from '../db/storage';
+import { formatEntryCell, formatTeacherShortName, formatSubjectShortName } from '../utils/formatters';
 
 export type ExportSessionMode =
   | 'ALL'           // Cả hai buổi (Chính khóa + Chéo buổi phụ)
@@ -407,176 +408,301 @@ export class ExportService {
   }
 
   /**
-   * Xuất Excel Thời khóa biểu Toàn trường theo LỚP (MỖI LỚP LÀ 1 CỘT)
-   * Hàng = Thứ / Buổi / Tiết, Cột = Từng Lớp
+   * Xuất Excel Thời khóa biểu Toàn trường theo LỚP.
+   * Mỗi lớp có hai cột con (Môn, GV), giữ cùng thứ tự buổi/ngày như bảng trên web.
    */
-  public static exportMasterByClassColumns(storage: StorageService, options: { weekNumber?: number; versionId?: string } = {}) {
+  public static exportMasterByClassColumns(storage: StorageService, options: { weekNumber?: number; versionId?: string; sessionFilter?: 'ALL' | 'MORNING' | 'AFTERNOON'; sessionMode?: ExportSessionMode; classId?: string; classIds?: string[]; gradeFilter?: number | 'ALL'; selectedSubjectIds?: string[]; includeTeacherName?: boolean; includeWeekPattern?: boolean; displayMode?: 'SHORT_NAME' | 'FULL_NAME' | 'SUBJECT_ONLY' } = {}) {
     const db = storage.getDB();
     const settings = db.schoolSettings;
-    const classes = (db.classes || []).filter((c) => c.active);
+    const classes = (db.classes || []).filter((c) => c.active && (!options.classIds || options.classIds.includes(c.id)) && (!options.classId || c.id === options.classId) && (!options.gradeFilter || options.gradeFilter === 'ALL' || c.grade === Number(options.gradeFilter)));
     const teachers = db.teachers || [];
     const subjects = db.subjects || [];
     const allEntries = storage.getTimetableEntries(options.versionId);
     const weekNum = options.weekNumber || 1;
 
     const wb = XLSX.utils.book_new();
-    const rows: any[] = [];
+    const buildSessionSheet = (session: SessionType) => {
+      const isMorning = session === 'MORNING';
+      const periodsCount = isMorning ? settings.morning_periods : settings.afternoon_periods;
+      const showSession = options.sessionMode !== 'SPLIT_SHEETS' && (options.sessionFilter === 'ALL' || !options.sessionFilter);
+      const lastCol = (showSession ? 2 : 1) + classes.length * 2 - 1;
+      const rows: any[][] = [
+        [`PHÒNG GD&ĐT HUYỆN / THÀNH PHỐ`, '', '', `THỜI KHÓA BIỂU TOÀN TRƯỜNG THEO LỚP`],
+        [`${settings.school_name.toUpperCase()} | Năm học: ${settings.school_year} | Học kỳ ${settings.semester}`],
+        [`Áp dụng từ: ${db.academicWeeks?.find((week) => week.week_number === weekNum)?.start_date || 'Đầu học kỳ'} • Tuần ${String(weekNum).padStart(2, '0')} (${showSession ? 'BUỔI SÁNG VÀ CHIỀU' : isMorning ? 'BUỔI SÁNG' : 'BUỔI CHIỀU'})`],
+      ];
+      const classHeader: any[] = showSession ? ['Thứ', 'Buổi', 'Tiết'] : ['Thứ', 'Tiết'];
+      classes.forEach((cls) => classHeader.push(`${cls.class_code}\nKhối ${cls.grade}`, ''));
+      rows.push(classHeader);
+      const detailHeader: any[] = Array(showSession ? 3 : 2).fill('');
+      classes.forEach(() => detailHeader.push('Môn', 'GV'));
+      rows.push(detailHeader);
+      const homeroomHeader: any[] = Array(showSession ? 3 : 2).fill('');
+      homeroomHeader[0] = 'GV Chủ nhiệm:';
+      classes.forEach((cls) => {
+        const homeroom = teachers.find((teacher) => teacher.id === cls.homeroom_teacher_id);
+        homeroomHeader.push(formatTeacherShortName(homeroom?.full_name) || '---', '');
+      });
+      rows.push(homeroomHeader);
 
-    rows.push([`THỜI KHÓA BIỂU TOÀN TRƯỜNG THEO LỚP (MỖI LỚP 1 CỘT)`]);
-    rows.push([`Trường THCS: ${settings.school_name.toUpperCase()} | Năm học: ${settings.school_year} | Học kỳ: ${settings.semester} | Tuần: ${weekNum}`]);
-    rows.push([]);
-
-    // Header 1: Lớp
-    const header1 = ['Thứ', 'Buổi', 'Tiết'];
-    classes.forEach((cls) => {
-      header1.push(`Lớp ${cls.class_code} (K${cls.grade})`);
-    });
-    rows.push(header1);
-
-    // Header 2: GVCN
-    const header2 = ['', '', 'GVCN:'];
-    classes.forEach((cls) => {
-      const homeroom = teachers.find((t) => t.id === cls.homeroom_teacher_id);
-      header2.push(homeroom ? homeroom.full_name : '---');
-    });
-    rows.push(header2);
-
-    // Data rows by Day, Session, Period
-    DAYS_OF_WEEK.forEach((d) => {
-      // Morning
-      for (let p = 1; p <= settings.morning_periods; p++) {
-        const row = [DAY_NAMES[d], 'Sáng', `Tiết ${p}`];
-        classes.forEach((cls) => {
-          const entry = allEntries.find(
-            (e) => e.class_id === cls.id && e.day_of_week === d && e.session === 'MORNING' && e.period === p
-          );
-          if (entry) {
-            const sub = subjects.find((s) => s.id === entry.subject_id);
-            const tch = teachers.find((t) => t.id === entry.teacher_id);
-            const isFlag = d === 'MON' && p === 1;
-            const isHome = d === 'FRI' && p === 5;
-            let text = isFlag ? '🚩 Chào cờ' : isHome ? '👥 Sinh hoạt lớp' : sub?.subject_name || '';
-            if (tch && !isFlag && !isHome) text += ` (${tch.full_name})`;
-            if (entry.academic_week_pattern === 'ODD') text += ' [Lẻ]';
-            if (entry.academic_week_pattern === 'EVEN') text += ' [Chẵn]';
-            row.push(text);
-          } else {
-            row.push('');
-          }
+      const dayMergeRanges: Array<{ s: { r: number; c: number }; e: { r: number; c: number } }> = [];
+      const sessionMergeRanges: Array<{ s: { r: number; c: number }; e: { r: number; c: number } }> = [];
+      const sessions: SessionType[] = options.sessionMode === 'SPLIT_SHEETS'
+        ? [session]
+        : options.sessionFilter === 'MORNING' ? ['MORNING'] : options.sessionFilter === 'AFTERNOON' ? ['AFTERNOON'] : ['MORNING', 'AFTERNOON'];
+      const dayWidth = sessions.reduce((count, session) => count + (session === 'MORNING' ? settings.morning_periods : settings.afternoon_periods), 0);
+      DAYS_OF_WEEK.forEach((day) => {
+        const firstDataRow = rows.length;
+        sessions.forEach((rowSession, sessionIndex) => {
+        const rowPeriods = rowSession === 'MORNING' ? settings.morning_periods : settings.afternoon_periods;
+        const firstSessionRow = rows.length;
+        for (let period = 1; period <= rowPeriods; period++) {
+          const row: any[] = [period === 1 && sessionIndex === 0 ? DAY_NAMES[day] : ''];
+          if (showSession) row.push(period === 1 ? (rowSession === 'MORNING' ? 'Sáng' : 'Chiều') : '');
+          row.push(period);
+          classes.forEach((cls) => {
+            const entry = allEntries.find((item) => item.class_id === cls.id && item.day_of_week === day && item.session === rowSession && item.period === period && (!options.selectedSubjectIds?.length || options.selectedSubjectIds.includes(item.subject_id)));
+            const subject = entry ? subjects.find((item) => item.id === entry.subject_id) : undefined;
+            const teacher = entry ? teachers.find((item) => item.id === entry.teacher_id) : undefined;
+            const specialTitle = day === 'MON' && rowSession === 'MORNING' && period === 1
+              ? 'Chào cờ'
+              : options.displayMode === 'FULL_NAME' ? subject?.subject_name || '' : formatSubjectShortName(subject?.subject_name, subject?.subject_code);
+            const weekSuffix = options.includeWeekPattern !== false ? (entry?.academic_week_pattern === 'ODD' ? '\nLẻ' : entry?.academic_week_pattern === 'EVEN' ? '\nChẵn' : '') : '';
+            row.push(entry ? `${specialTitle}${weekSuffix}` : '', entry && specialTitle !== 'Chào cờ' && options.displayMode !== 'SUBJECT_ONLY' && options.includeTeacherName !== false ? (options.displayMode === 'FULL_NAME' ? teacher?.full_name || '' : formatTeacherShortName(teacher?.full_name)) : '');
+          });
+          rows.push(row);
+        }
+        if (showSession && rowPeriods > 1) {
+          sessionMergeRanges.push({ s: { r: firstSessionRow, c: 1 }, e: { r: rows.length - 1, c: 1 } });
+        }
         });
-        rows.push(row);
-      }
+        if (dayWidth > 1) dayMergeRanges.push({ s: { r: firstDataRow, c: 0 }, e: { r: rows.length - 1, c: 0 } });
+      });
+      const timetableEndRow = rows.length - 1;
+      const rightFooterCol = Math.ceil((lastCol + 1) / 2);
+      const footerRow = (left: string, right: string) => {
+        const row = Array(lastCol + 1).fill('');
+        row[0] = left;
+        row[rightFooterCol] = right;
+        return row;
+      };
+      rows.push([], footerRow('NGƯỜI LẬP BIỂU', 'HIỆU TRƯỞNG PHÊ DUYỆT'));
+      rows.push(footerRow('(Ký và ghi rõ họ tên)', '(Ký tên và đóng dấu)'));
+      rows.push(footerRow('Ban Thời Khóa Biểu THCS', settings.school_name));
 
-      // Afternoon
-      for (let p = 1; p <= settings.afternoon_periods; p++) {
-        const row = [DAY_NAMES[d], 'Chiều', `Tiết ${p}`];
-        classes.forEach((cls) => {
-          const entry = allEntries.find(
-            (e) => e.class_id === cls.id && e.day_of_week === d && e.session === 'AFTERNOON' && e.period === p
-          );
-          if (entry) {
-            const sub = subjects.find((s) => s.id === entry.subject_id);
-            const tch = teachers.find((t) => t.id === entry.teacher_id);
-            let text = sub?.subject_name || '';
-            if (tch) text += ` (${tch.full_name})`;
-            if (entry.academic_week_pattern === 'ODD') text += ' [Lẻ]';
-            if (entry.academic_week_pattern === 'EVEN') text += ' [Chẵn]';
-            row.push(text);
-          } else {
-            row.push('');
+      const ws = XLSX.utils.aoa_to_sheet(rows);
+      ws['!merges'] = [
+        { s: { r: 0, c: 0 }, e: { r: 0, c: Math.min(2, lastCol) } },
+        ...(lastCol >= 3 ? [{ s: { r: 0, c: 3 }, e: { r: 0, c: lastCol } }] : []),
+        { s: { r: 1, c: 0 }, e: { r: 1, c: lastCol } },
+        { s: { r: 2, c: 0 }, e: { r: 2, c: lastCol } },
+        ...[1, 2, 3, 4].flatMap((offset) => [
+          { s: { r: timetableEndRow + offset, c: 0 }, e: { r: timetableEndRow + offset, c: rightFooterCol - 1 } },
+          { s: { r: timetableEndRow + offset, c: rightFooterCol }, e: { r: timetableEndRow + offset, c: lastCol } },
+        ]),
+        ...Array.from({ length: showSession ? 3 : 2 }, (_, c) => ({ s: { r: 3, c }, e: { r: 4, c } })),
+        { s: { r: 5, c: 0 }, e: { r: 5, c: showSession ? 2 : 1 } },
+        ...classes.map((_, index) => ({ s: { r: 3, c: (showSession ? 3 : 2) + index * 2 }, e: { r: 3, c: (showSession ? 4 : 3) + index * 2 } })),
+        ...classes.map((_, index) => ({ s: { r: 5, c: (showSession ? 3 : 2) + index * 2 }, e: { r: 5, c: (showSession ? 4 : 3) + index * 2 } })),
+        ...sessionMergeRanges,
+        ...dayMergeRanges,
+      ];
+      ws['!cols'] = showSession ? [{ wch: 8 }, { wch: 7 }, { wch: 5 }, ...classes.flatMap(() => [{ wch: 10 }, { wch: 12 }])] : [{ wch: 8 }, { wch: 5 }, ...classes.flatMap(() => [{ wch: 10 }, { wch: 12 }])];
+      ws['!pageSetup'] = { orientation: 'landscape', fitToWidth: 1, fitToHeight: 0 };
+      ws['!rows'] = rows.map((_, index) => ({ hpt: index === 0 ? 24 : index < 3 ? 20 : index < 5 ? 20 : index > timetableEndRow ? 24 : 24 }));
+
+      const border = { top: { style: 'thin', color: { rgb: '64748B' } }, bottom: { style: 'thin', color: { rgb: '64748B' } }, left: { style: 'thin', color: { rgb: '64748B' } }, right: { style: 'thin', color: { rgb: '64748B' } } };
+      const cellStyle = (fill: string, bold = false, align: 'left' | 'center' = 'center') => ({
+        font: { name: 'Arial', sz: 10, bold, color: { rgb: '172554' } },
+        fill: { patternType: 'solid', fgColor: { rgb: fill } },
+        alignment: { horizontal: align, vertical: 'center', wrapText: true },
+        border,
+      });
+      for (let r = 0; r < rows.length; r++) {
+        for (let c = 0; c <= lastCol; c++) {
+          const address = XLSX.utils.encode_cell({ r, c });
+          if (!ws[address]) ws[address] = { t: 's', v: '' };
+          if (r === 0) ws[address].s = { ...cellStyle('FFFFFF', true, c === 0 ? 'left' : 'center'), font: { name: 'Arial', sz: 13, bold: true, color: { rgb: '111827' } } };
+          else if (r === 2) ws[address].s = { ...cellStyle(isMorning ? 'FEF3C7' : 'EDE9FE', true, 'center'), font: { name: 'Arial', sz: 11, bold: true, color: { rgb: isMorning ? '92400E' : '5B21B6' } } };
+          else if (r === 3 || r === 4 || r === 5) ws[address].s = cellStyle(r === 3 ? 'CBD5E1' : 'E2E8F0', true);
+          else if (r >= 6 && r <= timetableEndRow) {
+            const fill = Math.floor((r - 6) / dayWidth) % 2 === 0 ? 'FFFFFF' : 'EAF2F8';
+            ws[address].s = cellStyle(c === 0 ? 'F1F5F9' : fill, c < (showSession ? 3 : 2), 'center');
+          } else if (r > timetableEndRow + 1) {
+            ws[address].s = cellStyle('FFFFFF', r === timetableEndRow + 2, 'center');
           }
-        });
-        rows.push(row);
+        }
       }
+      return ws;
+    };
+
+    if (options.sessionMode === 'SPLIT_SHEETS') {
+      XLSX.utils.book_append_sheet(wb, buildSessionSheet('MORNING'), 'Buoi_Sang');
+      XLSX.utils.book_append_sheet(wb, buildSessionSheet('AFTERNOON'), 'Buoi_Chieu');
+    } else if (options.sessionFilter === 'ALL' || !options.sessionFilter) {
+      XLSX.utils.book_append_sheet(wb, buildSessionSheet('MORNING'), 'Toan_Truong');
+    } else if (options.sessionFilter === 'MORNING') {
+      XLSX.utils.book_append_sheet(wb, buildSessionSheet('MORNING'), 'Buoi_Sang');
+    } else {
+      XLSX.utils.book_append_sheet(wb, buildSessionSheet('AFTERNOON'), 'Buoi_Chieu');
+    }
+    XLSX.writeFile(wb, `TKB_TOAN_TRUONG_THEO_LOP_${options.sessionMode === 'SPLIT_SHEETS' ? 'TACH_BUOI_' : ''}TUAN_${weekNum}.xlsx`, { cellStyles: true });
+  }
+
+  /** Export the horizontal class matrix using the same subject and teacher labels as the web view. */
+  public static exportMasterByClassRows(storage: StorageService, options: { weekNumber?: number; versionId?: string; sessionFilter?: 'ALL' | 'MORNING' | 'AFTERNOON'; classIds?: string[]; gradeFilter?: number | 'ALL' } = {}) {
+    const db = storage.getDB();
+    const settings = db.schoolSettings;
+    const classes = (db.classes || []).filter((cls) => cls.active && (!options.classIds || options.classIds.includes(cls.id)) && (!options.gradeFilter || options.gradeFilter === 'ALL' || cls.grade === Number(options.gradeFilter)));
+    const teachers = db.teachers || [];
+    const subjects = db.subjects || [];
+    const entries = storage.getTimetableEntries(options.versionId);
+    const weekNum = options.weekNumber || 1;
+    const sessions: SessionType[] = options.sessionFilter === 'MORNING' ? ['MORNING'] : options.sessionFilter === 'AFTERNOON' ? ['AFTERNOON'] : ['MORNING', 'AFTERNOON'];
+    const columns = DAYS_OF_WEEK.flatMap((day) => sessions.flatMap((session) => {
+      const count = session === 'MORNING' ? settings.morning_periods : settings.afternoon_periods;
+      return Array.from({ length: count }, (_, index) => ({ day, session, period: index + 1, label: `${session === 'MORNING' ? 'S' : 'C'}${index + 1}` }));
+    }));
+    const baseColumns = 2;
+    const rows: any[][] = [
+      [`THỜI KHÓA BIỂU TOÀN TRƯỜNG THEO LỚP - MA TRẬN HÀNG NGANG`],
+      [`${settings.school_name.toUpperCase()} | Năm học: ${settings.school_year} | Học kỳ: ${settings.semester} | Tuần: ${weekNum}`],
+      ['Lớp', 'GVCN', ...DAYS_OF_WEEK.flatMap((day) => [DAY_NAMES[day].toUpperCase(), ...Array(Math.max(0, (sessions.reduce((total, session) => total + (session === 'MORNING' ? settings.morning_periods : settings.afternoon_periods), 0)) - 1)).fill('')])],
+      ['', '', ...columns.map((column) => column.label)],
+    ];
+    classes.forEach((cls) => {
+      const homeroom = teachers.find((teacher) => teacher.id === cls.homeroom_teacher_id);
+      const row: any[] = [`${cls.class_code}\nK${cls.grade}`, formatTeacherShortName(homeroom?.full_name) || '---'];
+      columns.forEach((column) => {
+        const entry = entries.find((item) => item.class_id === cls.id && item.day_of_week === column.day && item.session === column.session && item.period === column.period);
+        const subject = entry ? subjects.find((item) => item.id === entry.subject_id) : undefined;
+        const teacher = entry ? teachers.find((item) => item.id === entry.teacher_id) : undefined;
+        const isFlag = column.day === 'MON' && column.session === 'MORNING' && column.period === 1;
+        row.push(entry ? formatEntryCell(subject?.subject_name, subject?.subject_code, teacher?.full_name, isFlag, false) : '');
+      });
+      rows.push(row);
     });
 
     const ws = XLSX.utils.aoa_to_sheet(rows);
-    XLSX.utils.book_append_sheet(wb, ws, 'TKB_Theo_Lop_Moi_Lop_1_Cot');
-    XLSX.writeFile(wb, `TKB_TOAN_TRUONG_THEO_LOP_COT_TUAN_${weekNum}.xlsx`);
+    const periodsPerDay = columns.length / DAYS_OF_WEEK.length;
+    ws['!merges'] = [
+      { s: { r: 0, c: 0 }, e: { r: 0, c: baseColumns + columns.length - 1 } },
+      { s: { r: 1, c: 0 }, e: { r: 1, c: baseColumns + columns.length - 1 } },
+      { s: { r: 2, c: 0 }, e: { r: 3, c: 0 } },
+      { s: { r: 2, c: 1 }, e: { r: 3, c: 1 } },
+      ...DAYS_OF_WEEK.map((_, index) => ({ s: { r: 2, c: baseColumns + index * periodsPerDay }, e: { r: 2, c: baseColumns + (index + 1) * periodsPerDay - 1 } })),
+    ];
+    ws['!cols'] = [{ wch: 10 }, { wch: 12 }, ...columns.map(() => ({ wch: 10 }))];
+    ws['!pageSetup'] = { orientation: 'landscape', fitToWidth: 1, fitToHeight: 0 };
+    const border = { top: { style: 'thin', color: { rgb: '64748B' } }, bottom: { style: 'thin', color: { rgb: '64748B' } }, left: { style: 'thin', color: { rgb: '64748B' } }, right: { style: 'thin', color: { rgb: '64748B' } } };
+    for (let r = 0; r < rows.length; r++) {
+      for (let c = 0; c < baseColumns + columns.length; c++) {
+        const address = XLSX.utils.encode_cell({ r, c });
+        if (!ws[address]) ws[address] = { t: 's', v: '' };
+        const header = r === 2 || r === 3;
+        ws[address].s = {
+          font: { name: 'Arial', sz: r === 0 ? 14 : 9, bold: r < 4 || c < 2, color: { rgb: '111827' } },
+          fill: { patternType: 'solid', fgColor: { rgb: r === 2 ? 'CBD5E1' : r === 3 ? 'E2E8F0' : r >= 4 && (r - 4) % 2 ? 'F8FAFC' : 'FFFFFF' } },
+          alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+          border: r >= 2 ? border : undefined,
+        };
+      }
+    }
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Ma_tran_lop');
+    XLSX.writeFile(wb, `TKB_TOAN_TRUONG_MA_TRAN_TUAN_${weekNum}.xlsx`, { cellStyles: true });
   }
 
   /**
-   * Xuất Excel Thời khóa biểu Toàn trường theo GIÁO VIÊN (MỖI GIÁO VIÊN LÀ 1 CỘT)
-   * Hàng = Thứ / Buổi / Tiết, Cột = Từng Giáo Viên
+   * Xuất Excel theo giáo viên, mỗi buổi là một sheet và mỗi giáo viên là một cột.
    */
-  public static exportMasterByTeacherColumns(storage: StorageService, options: { weekNumber?: number; versionId?: string } = {}) {
+  public static exportMasterByTeacherColumns(storage: StorageService, options: { weekNumber?: number; versionId?: string; sessionFilter?: 'ALL' | 'MORNING' | 'AFTERNOON'; sessionMode?: ExportSessionMode; teacherIds?: string[]; selectedSubjectIds?: string[]; includeWeekPattern?: boolean } = {}) {
     const db = storage.getDB();
     const settings = db.schoolSettings;
-    const teachers = (db.teachers || []).filter((t) => t.active);
+    const teachers = (db.teachers || []).filter((t) => t.active && (!options.teacherIds || options.teacherIds.includes(t.id)));
     const classes = db.classes || [];
     const subjects = db.subjects || [];
     const allEntries = storage.getTimetableEntries(options.versionId);
     const weekNum = options.weekNumber || 1;
 
     const wb = XLSX.utils.book_new();
-    const rows: any[] = [];
+    const buildTeacherSheet = (splitSession?: SessionType) => {
+      const sessions: SessionType[] = splitSession ? [splitSession] : options.sessionFilter === 'MORNING' ? ['MORNING'] : options.sessionFilter === 'AFTERNOON' ? ['AFTERNOON'] : ['MORNING', 'AFTERNOON'];
+      const showSession = sessions.length > 1;
+      const firstTeacherCol = showSession ? 3 : 2;
+      const rows: any[][] = [
+        [`PHÒNG GD&ĐT HUYỆN / THÀNH PHỐ | THỜI KHÓA BIỂU TOÀN TRƯỜNG THEO GIÁO VIÊN`],
+        [`${settings.school_name.toUpperCase()} | Năm học: ${settings.school_year} | Học kỳ: ${settings.semester} | Tuần: ${weekNum}`],
+      ];
+      rows.push([...(showSession ? ['Thứ', 'Buổi', 'Tiết'] : ['Thứ', 'Tiết']), ...teachers.map((tch) => {
+        const mainSub = subjects.find((s) => s.id === tch.main_subject_id);
+        return `${formatTeacherShortName(tch.full_name)}\n${mainSub?.subject_code || tch.department || ''}`;
+      })]);
+      rows.push([...(showSession ? ['Tổng số tiết dạy:', '', ''] : ['Tổng số tiết dạy:', '']), ...teachers.map((tch) => `${allEntries.filter((entry) => entry.teacher_id === tch.id).length} tiết`)]);
 
-    rows.push([`THỜI KHÓA BIỂU TOÀN TRƯỜNG THEO GIÁO VIÊN (MỖI GIÁO VIÊN 1 CỘT)`]);
-    rows.push([`Trường THCS: ${settings.school_name.toUpperCase()} | Năm học: ${settings.school_year} | Học kỳ: ${settings.semester} | Tuần: ${weekNum}`]);
-    rows.push([]);
-
-    // Header 1: Giáo viên
-    const header1 = ['Thứ', 'Buổi', 'Tiết'];
-    teachers.forEach((tch) => {
-      header1.push(tch.full_name);
-    });
-    rows.push(header1);
-
-    // Header 2: Tổ chuyên môn
-    const header2 = ['', '', 'Tổ / Môn:'];
-    teachers.forEach((tch) => {
-      const mainSub = subjects.find((s) => s.id === tch.main_subject_id);
-      header2.push(`${tch.department} (${mainSub?.subject_code || ''})`);
-    });
-    rows.push(header2);
-
-    // Data rows by Day, Session, Period
-    DAYS_OF_WEEK.forEach((d) => {
-      // Morning
-      for (let p = 1; p <= settings.morning_periods; p++) {
-        const row = [DAY_NAMES[d], 'Sáng', `Tiết ${p}`];
-        teachers.forEach((tch) => {
-          const entry = allEntries.find(
-            (e) => e.teacher_id === tch.id && e.day_of_week === d && e.session === 'MORNING' && e.period === p
-          );
-          if (entry) {
-            const cls = classes.find((c) => c.id === entry.class_id);
-            const sub = subjects.find((s) => s.id === entry.subject_id);
-            let text = `${cls?.class_code || ''} (${sub?.subject_code || sub?.subject_name || ''})`;
-            if (entry.academic_week_pattern === 'ODD') text += ' [Lẻ]';
-            if (entry.academic_week_pattern === 'EVEN') text += ' [Chẵn]';
-            row.push(text);
-          } else {
-            row.push('');
+      const dayMerges: Array<{ s: { r: number; c: number }; e: { r: number; c: number } }> = [];
+      const sessionMerges: Array<{ s: { r: number; c: number }; e: { r: number; c: number } }> = [];
+      const dailyRows = sessions.reduce((sum, session) => sum + (session === 'MORNING' ? settings.morning_periods : settings.afternoon_periods), 0);
+      DAYS_OF_WEEK.forEach((day) => {
+        const firstDayRow = rows.length;
+        sessions.forEach((session, sessionIndex) => {
+          const periodCount = session === 'MORNING' ? settings.morning_periods : settings.afternoon_periods;
+          const firstSessionRow = rows.length;
+          for (let period = 1; period <= periodCount; period++) {
+            const row: any[] = [period === 1 && sessionIndex === 0 ? DAY_NAMES[day] : ''];
+            if (showSession) row.push(period === 1 ? session === 'MORNING' ? 'Sáng' : 'Chiều' : '');
+            row.push(period);
+            teachers.forEach((teacher) => {
+              const entry = allEntries.find((item) => item.teacher_id === teacher.id && item.day_of_week === day && item.session === session && item.period === period && (!options.selectedSubjectIds?.length || options.selectedSubjectIds.includes(item.subject_id)));
+              if (!entry) {
+                row.push('');
+                return;
+              }
+              const cls = classes.find((item) => item.id === entry.class_id);
+              const subject = subjects.find((item) => item.id === entry.subject_id);
+              const patternLabel = options.includeWeekPattern === false ? '' : entry.academic_week_pattern === 'ODD' ? '\nLẻ' : entry.academic_week_pattern === 'EVEN' ? '\nChẵn' : '';
+              row.push(`${cls?.class_code || ''}\n${subject?.subject_code || subject?.subject_name || ''}${patternLabel}`);
+            });
+            rows.push(row);
           }
+          if (showSession && periodCount > 1) sessionMerges.push({ s: { r: firstSessionRow, c: 1 }, e: { r: rows.length - 1, c: 1 } });
         });
-        rows.push(row);
-      }
-
-      // Afternoon
-      for (let p = 1; p <= settings.afternoon_periods; p++) {
-        const row = [DAY_NAMES[d], 'Chiều', `Tiết ${p}`];
-        teachers.forEach((tch) => {
-          const entry = allEntries.find(
-            (e) => e.teacher_id === tch.id && e.day_of_week === d && e.session === 'AFTERNOON' && e.period === p
-          );
-          if (entry) {
-            const cls = classes.find((c) => c.id === entry.class_id);
-            const sub = subjects.find((s) => s.id === entry.subject_id);
-            let text = `${cls?.class_code || ''} (${sub?.subject_code || sub?.subject_name || ''})`;
-            if (entry.academic_week_pattern === 'ODD') text += ' [Lẻ]';
-            if (entry.academic_week_pattern === 'EVEN') text += ' [Chẵn]';
-            row.push(text);
-          } else {
-            row.push('');
-          }
-        });
-        rows.push(row);
-      }
-    });
+        if (dailyRows > 1) dayMerges.push({ s: { r: firstDayRow, c: 0 }, e: { r: rows.length - 1, c: 0 } });
+      });
 
     const ws = XLSX.utils.aoa_to_sheet(rows);
-    XLSX.utils.book_append_sheet(wb, ws, 'TKB_Theo_GV_Moi_GV_1_Cot');
-    XLSX.writeFile(wb, `TKB_TOAN_TRUONG_THEO_GV_COT_TUAN_${weekNum}.xlsx`);
+      ws['!merges'] = [
+        { s: { r: 0, c: 0 }, e: { r: 0, c: firstTeacherCol + teachers.length - 1 } },
+        { s: { r: 1, c: 0 }, e: { r: 1, c: firstTeacherCol + teachers.length - 1 } },
+        { s: { r: 3, c: 0 }, e: { r: 3, c: firstTeacherCol - 1 } },
+        ...sessionMerges,
+        ...dayMerges,
+      ];
+      ws['!cols'] = showSession ? [{ wch: 8 }, { wch: 7 }, { wch: 5 }, ...teachers.map(() => ({ wch: 15 }))] : [{ wch: 8 }, { wch: 5 }, ...teachers.map(() => ({ wch: 15 }))];
+      ws['!pageSetup'] = { orientation: 'landscape', fitToWidth: 1, fitToHeight: 0 };
+      const border = { top: { style: 'thin', color: { rgb: '64748B' } }, bottom: { style: 'thin', color: { rgb: '64748B' } }, left: { style: 'thin', color: { rgb: '64748B' } }, right: { style: 'thin', color: { rgb: '64748B' } } };
+      for (let r = 0; r < rows.length; r++) {
+        for (let c = 0; c <= firstTeacherCol + teachers.length - 1; c++) {
+          const address = XLSX.utils.encode_cell({ r, c });
+          if (!ws[address]) ws[address] = { t: 's', v: '' };
+          ws[address].s = {
+            font: { name: 'Arial', sz: r < 2 ? 12 : 9, bold: r < 4 || c < firstTeacherCol, color: { rgb: '111827' } },
+            fill: { patternType: 'solid', fgColor: { rgb: r === 2 ? 'CBD5E1' : r === 3 ? 'E2E8F0' : r >= 4 && Math.floor((r - 4) / Math.max(1, dailyRows)) % 2 ? 'F8FAFC' : 'FFFFFF' } },
+            alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+            border: r >= 2 ? border : undefined,
+          };
+        }
+      }
+      return ws;
+    };
+
+    if (options.sessionMode === 'SPLIT_SHEETS') {
+      XLSX.utils.book_append_sheet(wb, buildTeacherSheet('MORNING'), 'Buoi_Sang');
+      XLSX.utils.book_append_sheet(wb, buildTeacherSheet('AFTERNOON'), 'Buoi_Chieu');
+    } else {
+      const sheetName = options.sessionFilter === 'MORNING' ? 'Buoi_Sang' : options.sessionFilter === 'AFTERNOON' ? 'Buoi_Chieu' : 'Toan_Truong';
+      XLSX.utils.book_append_sheet(wb, buildTeacherSheet(), sheetName);
+    }
+    XLSX.writeFile(wb, `TKB_TOAN_TRUONG_THEO_GV_COT_TUAN_${weekNum}.xlsx`, { cellStyles: true });
   }
 }
